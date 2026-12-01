@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Managed by prabhask5/standards (templates/pre-push): the quick checks of tests/ci.toml ([quick] run)
+# before every push, so a formatting or lint slip shows up here, in seconds, not in CI.
+#   enable once per clone:   git config core.hooksPath .githooks   (devbox's gitconfig does it for every repo)
+#   skip once:               git push --no-verify
+set -uo pipefail
+
+root=$(git rev-parse --show-toplevel) || exit 0
+cd "$root" || exit 0
+[ -f tests/ci.toml ] || exit 0
+
+# Pushing only a deletion has nothing to check.
+zero=0000000000000000000000000000000000000000
+refs=0 deletions=0
+while read -r _ local_sha _ _; do
+  refs=$((refs + 1))
+  [ "$local_sha" = "$zero" ] && deletions=$((deletions + 1))
+done
+[ "$refs" -gt 0 ] && [ "$refs" = "$deletions" ] && exit 0
+
+mapfile -t checks < <(python3 - <<'PY'
+import sys, tomllib
+try:
+    cfg = tomllib.load(open("tests/ci.toml", "rb"))
+except Exception as e:  # a broken file is CI's to report, not a reason to block the push
+    print(f"# tests/ci.toml: {e}", file=sys.stderr); sys.exit(0)
+run = cfg.get("quick", {}).get("run", [])
+for c in ([run] if isinstance(run, str) else run):
+    print(c)
+PY
+)
+[ ${#checks[@]} -gt 0 ] || exit 0
+
+start=$(date +%s)
+for cmd in "${checks[@]}"; do
+  printf '\033[2mpre-push: %s\033[0m\n' "$cmd"
+  if ! bash -c "$cmd"; then
+    printf '\033[31mpre-push: failed: %s\033[0m\n' "$cmd"
+    printf 'Fix it, or push anyway with: git push --no-verify\n'
+    exit 1
+  fi
+done
+printf '\033[32mpre-push: %d checks passed in %ss\033[0m\n' "${#checks[@]}" "$(( $(date +%s) - start ))"

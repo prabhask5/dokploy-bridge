@@ -1,10 +1,6 @@
-// Persistent state in one JSON file, written atomically.
-//
-// state.apps[appId]     = { baseline, previewPortSynced, previewEnvWritten, defaults? (legacy) }
-// state.reported[depId] = { gh, check, repo, sha, checkName, status }  Dokploy deployment -> GitHub
-// state.previews[pdId]  = { repo, githubId, environment, gh: [ids] }   Dokploy preview -> GitHub
-// state.pending[key]    = { repo, sha, gh, check, ... }                build running before Dokploy wrote its record
-// state.domains[domId]  = { appId, host, origin, monitorId?, created?, ... } application domain -> Kuma monitor
+// Persistent state in one JSON file, written atomically (temp file + rename). Its shape is a
+// compatibility promise to running installs: add fields, never rename or repurpose them.
+// ARCHITECTURE.md "State" describes every key.
 import fs from "node:fs";
 import path from "node:path";
 

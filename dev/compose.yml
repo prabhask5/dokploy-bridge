@@ -1,0 +1,12 @@
+# A throwaway Uptime Kuma for working on the monitor feature (src/kuma.mjs, src/domains.mjs).
+#   docker compose -f dev/compose.yml up -d    then create the admin user at http://127.0.0.1:3001
+#   docker compose -f dev/compose.yml down -v  removes it and its data
+# 1.23 is the version whose Socket.IO events the bridge speaks (ARCHITECTURE.md, "Uptime Kuma").
+services:
+  uptime-kuma:
+    image: louislam/uptime-kuma:1.23.17
+    ports: ["127.0.0.1:3001:3001"]
+    volumes: [kuma-data:/app/data]
+
+volumes:
+  kuma-data:

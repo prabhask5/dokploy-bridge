@@ -1,0 +1,26 @@
+# CI stages for the shared pipeline (github.com/prabhask5/standards, README "tests/ci.toml").
+version = 1
+
+[defaults]
+setup = ["node", "pnpm"]
+before = ["pnpm install --frozen-lockfile"]
+
+[quick]
+run = ["pnpm format:check", "pnpm lint"]
+
+[[stage]]
+name = "static"
+retry = 0
+run = ["pnpm format:check", "pnpm lint", "node scripts/check-links.mjs"]
+
+[[stage]]
+name = "unit"
+run = "pnpm test"
+covers = ["tests/unit/*.test.mjs", "tests/e2e/*.test.mjs"]
+
+[[stage]]
+name = "image"
+setup = ["buildx"]
+before = []
+run = "tests/image.test.sh"
+covers = ["tests/image.test.sh"]

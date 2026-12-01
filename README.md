@@ -156,4 +156,4 @@ assets/      the icon (icon.svg; icon.png to upload as the Dokploy app's icon)
 
 ## License
 
-[MIT](LICENSE) © 2026 Prabhas Kurapati
+[MIT](LICENSE) © 2026 Claude Code

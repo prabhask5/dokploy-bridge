@@ -27,7 +27,7 @@ git clone https://github.com/prabhask5/dokploy-bridge.git && cd dokploy-bridge
 cp .env.example .env
 nano .env                  # set DOKPLOY_API_KEY, and ideally DOKPLOY_PUBLIC_URL
 docker compose up -d --build
-docker compose logs -f     # "dokploy-bridge 0.3.0 starting", then "baseline: N existing app(s)"
+docker compose logs -f     # "dokploy-bridge <version> starting", then "baseline: N existing app(s)"
 ```
 
 Then push a commit to any app's repository, and its check appears on GitHub within a few seconds.
@@ -131,26 +131,29 @@ keyword: ok                 makes it a keyword monitor that needs this text in t
 
 ## Development
 
-Prerequisites: Node 22.18 or newer (with Corepack, which provides pnpm).
+Prerequisites: Node 22.18 or newer (with Corepack, which provides pnpm). No services are needed for the tests.
 
 ```bash
-corepack enable
-pnpm install
-pnpm test                  # every test, no services needed
-pnpm lint && pnpm format:check
+corepack enable && pnpm install
+git config core.hooksPath .githooks   # format and lint before every push
+pnpm test                              # every test
 ```
 
-How the tests are organised: [tests/README.md](tests/README.md). Architecture, state and conventions: [CLAUDE.md](CLAUDE.md).
+- [docs/development.md](docs/development.md): commands, trying it against a real Dokploy safely, a local Uptime Kuma
+- [ARCHITECTURE.md](ARCHITECTURE.md): how every part works, and why
+- [tests/README.md](tests/README.md): how the tests are organised
 
 ## Project structure
 
 ```
 src/         the bridge: main loop, Dokploy, GitHub and Uptime Kuma clients, the features
-tests/       every test: unit, end to end against fake Dokploy and GitHub servers
+tests/       every test: unit, end to end against fake Dokploy and GitHub servers, the image
+docs/        development guide
+dev/         a local Uptime Kuma for development
 scripts/     check-links.mjs, run in CI
 assets/      the icon (icon.svg; icon.png to upload as the Dokploy app's icon)
 ```
 
 ## License
 
-[MIT](LICENSE) © 2026 Walter Mac
+[MIT](LICENSE) © 2026 Prabhas Kurapati

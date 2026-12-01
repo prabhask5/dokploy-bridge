@@ -7,7 +7,7 @@ services:
     restart: unless-stopped
     env_file: .env
     volumes:
-      # state.json and defaults.json. Keep this between updates, or the bridge starts over.
+      # state.json. Keep this between updates, or the bridge starts over.
       - bridge-data:/data
       # Dokploy's build logs, so failed checks can show the end of the log. Optional.
       - /etc/dokploy/logs:/etc/dokploy/logs:ro

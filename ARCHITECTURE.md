@@ -1,0 +1,372 @@
+# dokploy-bridge: architecture
+
+dokploy-bridge adds what Vercel does on GitHub to a self-hosted [Dokploy](https://dokploy.com): a check and a GitHub Deployment for every production and preview deploy, cleanup of a pull request's preview when it closes, settings for new apps and domains, and an Uptime Kuma monitor per new domain. It is one Node.js process with no runtime dependencies. It polls Dokploy's API and acts on GitHub as the GitHub App Dokploy already uses.
+
+Three constraints shaped it:
+
+- **Nothing per repository.** Dokploy sends no deploy webhooks, so the bridge polls. It acts on GitHub through Dokploy's own App, so there are no webhooks, workflow files or second GitHub App to set up.
+- **Never surprise the owner.** What existed before the bridge is recorded and left alone, every feature can be switched off, and `DRY_RUN` shows every change before it is made.
+- **Never get stuck.** A check must always end, even if Dokploy never writes a record. An error in one app never stops the others.
+
+This document explains every part at the level of real function names. The rules for changing it are in [CLAUDE.md](CLAUDE.md); the commands in [docs/development.md](docs/development.md).
+
+## Contents
+
+- [The system at a glance](#the-system-at-a-glance)
+- [The main loop](#the-main-loop)
+- [Configuration](#configuration)
+- [State](#state)
+- [The HTTP clients](#the-http-clients)
+- [Reporting deployments and checks](#reporting-deployments-and-checks)
+- [Builds Dokploy hasn't recorded yet](#builds-dokploy-hasnt-recorded-yet)
+- [Cleaning up closed pull requests](#cleaning-up-closed-pull-requests)
+- [New apps](#new-apps)
+- [Domains and uptime monitors](#domains-and-uptime-monitors)
+- [The Uptime Kuma client](#the-uptime-kuma-client)
+- [Security](#security)
+- [Outside programs and their quirks](#outside-programs-and-their-quirks)
+- [Infrastructure and deployment](#infrastructure-and-deployment)
+- [Testing and CI](#testing-and-ci)
+- [Decisions](#decisions)
+- [Limits and future work](#limits-and-future-work)
+- [Glossary](#glossary)
+
+## The system at a glance
+
+```
+                    the Dokploy server
+ ┌──────────────────────────────────────────────────────────────────┐
+ │  dokploy-network (Docker)                                        │
+ │                                                                  │
+ │  ┌─────────────┐  GET project.all,          ┌─────────────────┐  │
+ │  │   Dokploy   │◀─ application.one, … ──────│  dokploy-bridge │  │
+ │  │  :3000/api  │  POST application.update,  │  node src/      │  │
+ │  └─────────────┘  domain.update             │  index.mjs      │  │
+ │         │ writes                            │                 │  │
+ │         ▼                                   │  /data/         │  │
+ │  /etc/dokploy/logs/… ──── read-only mount ─▶│   state.json    │  │
+ │                                             └───┬─────────┬───┘  │
+ │  ┌──────────────┐  Socket.IO over WebSocket     │         │      │
+ │  │ Uptime Kuma  │◀──────────────────────────────┘         │      │
+ │  │ (optional)   │  login, add, deleteMonitor              │      │
+ │  └──────────────┘                                         │      │
+ └───────────────────────────────────────────────────────────┼──────┘
+                                                             │ HTTPS, as Dokploy's GitHub App
+                                                             ▼
+                                  api.github.com (or GitHub Enterprise Server /api/v3)
+                                  deployments, check runs, statuses, environments
+```
+
+- **dokploy-bridge**: one Node.js process (ES modules, plain JavaScript), in a container on the Dokploy server. It listens on no port.
+- **Dokploy**: the deployment platform. The bridge reads its tRPC-style REST API with an owner or admin API key, and reads its build logs from disk when they are mounted.
+- **GitHub**: where deployments and checks appear. The bridge signs in as the GitHub App Dokploy created when GitHub was connected.
+- **Uptime Kuma** (optional): the bridge creates and deletes monitors through the same Socket.IO events Kuma's web page uses.
+
+**Tech stack:** Node.js ≥ 22.18 (built-in `fetch`, `WebSocket`, `crypto`, `node:test`), no runtime dependencies, Prettier and ESLint as dev tools, the `node:24-alpine` image. Targets Dokploy's current API (both the older and newer project shapes) and Uptime Kuma 1.23.
+
+| Module                | Responsibility                                                                             |
+| --------------------- | ------------------------------------------------------------------------------------------ |
+| `src/index.mjs`       | `createContext()`, `tick()`, `main()`                                                      |
+| `src/config.mjs`      | Environment → `cfg`, with validation; `loadConfig(env)` is pure                            |
+| `src/log.mjs`         | Timestamped logger; `log.once(key, …)`                                                     |
+| `src/store.mjs`       | `state.json`, loaded once, written atomically                                              |
+| `src/clients.mjs`     | `dk()` (Dokploy) and `gh()` (GitHub as Dokploy's App), `HttpError`                         |
+| `src/kuma.mjs`        | `createKuma()`: a minimal Socket.IO client                                                 |
+| `src/util.mjs`        | Pure helpers: commit parsing, URLs, secret masking, environment names, description markers |
+| `src/reporting.mjs`   | Deployments, check runs, the commit-status fallback, in-progress checks                    |
+| `src/sync.mjs`        | One app: production and previews reported, then cleanup                                    |
+| `src/cleanup.mjs`     | Deleting closed pull requests' deployments and environments                                |
+| `src/newapps.mjs`     | `NEW_APP_*` settings, once                                                                 |
+| `src/previews.mjs`    | Preview port and preview environment variables for new apps                                |
+| `src/domains.mjs`     | `NEW_DOMAIN_*` settings and Kuma monitors for new domains                                  |
+| `src/healthcheck.mjs` | The container's `HEALTHCHECK`                                                              |
+
+## The main loop
+
+`main()` loads the configuration, prints every error and exits 1 if there is one, creates the context, saves the state once (to prove the data directory is writable before anything else happens), logs which features are on, and then runs `tick()` every `POLL_SECONDS` (default 10, minimum 5). A tick that throws is logged and the next one tries again. `SIGTERM` and `SIGINT` exit at once: every write to the state file is atomic, so stopping mid-tick loses at most the work of that tick, and that work is repeated on the next start.
+
+### The context
+
+Every function receives one object instead of importing clients:
+
+```js
+{ cfg, log, store: { state, save }, dk, gh, kuma, flags: { checksUnavailable }, swept: Set }
+```
+
+`createContext(cfg, overrides)` builds the real ones, and tests pass fakes through `overrides`. `flags` holds what the bridge learned while running (the GitHub App lacks the Checks permission; the rollback registry's resolved id), and `swept` the repositories already swept for orphaned previews since this start.
+
+### A tick
+
+1. **List the apps.** `GET project.all`. Newer Dokploy versions nest applications under `project.environments[].applications`, older ones list them under `project.applications`; both are read, deduplicated by `applicationId` in a `Map`.
+2. **For each app** that isn't ignored (`dokploy-bridge: off` in its description, or its `name` or `appName` in `IGNORE_APPS`):
+   1. Make sure it has a state record. On the very first tick every app is recorded with `baseline: true`. An app that appears later is new: `newApp` is `pending`, so it gets the `NEW_APP_*` settings.
+   2. `GET application.one` for the full app (domains, environment variables, recent deployments). The ignore check runs again on the full record, in case the list's entry lacks the description.
+   3. For new apps only: `applyNewAppSettings()` then `followUpNewApp()`.
+   4. `syncApp()`: report deployments, clean up previews.
+
+   Each app runs inside its own `try`. An error is logged with the app's name and the loop moves on, so one broken app (a deleted repository, a revoked installation) never stops the others.
+
+3. **Domains.** `syncDomains()` gets the apps read in step 2 and the ids of every listed app, so it can tell a domain that was removed from one that merely belongs to an app that failed to load this tick.
+4. **Finish.** On the first tick, set `baselined` and log how many apps were left alone. Save the state, and write the current time to the heartbeat file.
+
+The heartbeat is written only at the end of a tick that got through step 1, which is what makes the health check meaningful (see [Infrastructure](#infrastructure-and-deployment)).
+
+Apps are processed one after another, and every API call is awaited. With a 10-second interval and tens of apps that is fast enough, keeps the request rate to Dokploy and GitHub gentle, and means no two writes to the state ever race.
+
+## Configuration
+
+`loadConfig(env = process.env)` is a pure function from an environment to `{ cfg, errors }`. Small parsers make the intent of each setting explicit:
+
+- `bool(v, def)` and `num(v, def)`: a setting with a default.
+- `opt(v)` and `optBool(v)`: an _optional_ setting, `undefined` when unset. For the `NEW_APP_*` and `NEW_DOMAIN_*` settings, unset means "leave Dokploy's value alone", which is different from `false`.
+- `list(v)`: comma-separated names.
+
+Validation collects every problem rather than stopping at the first: a missing `DOKPLOY_API_KEY`, URLs that aren't http(s), booleans that aren't booleans, build types and certificate types outside Dokploy's sets, Kuma numbers below their minimum (an interval under 20 seconds is refused, as Kuma's form refuses it), a preview environment name without `{pr}` (cleanup needs to recognise it), and identical check names for production and previews (the in-progress adoption below matches on the name). `main()` prints them all and exits 1, so the container fails on deploy rather than half-working.
+
+Settings from versions that copied a template app's settings (`TEMPLATE_APP`, `DEFAULTS`, `DEFAULTS_FILE`) are collected in `cfg.retiredVars`, and `main()` says once that they do nothing.
+
+## State
+
+`state.json` in `DATA_DIR` (default `/data`). `createStore(file)` reads it once at start and merges it over the empty shape, so a file from an older version gains the keys it lacks. A file that exists but can't be parsed is an error, never silently replaced: starting over would report every deployment again. `save()` writes `state.json.tmp` and renames it over `state.json`, which is atomic on one file system, so a crash leaves either the old file or the new one.
+
+**The shape is a compatibility promise** to running installs: fields are added, never renamed or repurposed.
+
+| Key                             | Shape                                                                                 | Meaning                                                                                                                                                                                      |
+| ------------------------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `baselined`                     | bool                                                                                  | Set after the first tick. On that tick existing deployments are recorded with `skipped: true` and not reported.                                                                              |
+| `apps[applicationId]`           | `{ baseline, newApp, previewPortSynced, previewEnvWritten, defaults? }`               | `baseline: true`: the app existed before the bridge and nothing here touches it. `newApp: { rollback, previews, build }`, each `pending`, `done` or `n/a`. `defaults` is legacy and ignored. |
+| `reported[deploymentId]`        | `{ gh, check, repo, sha, checkName, status, at, skipped?, noted? }`                   | Dokploy deployment → GitHub deployment id and check run id. Reported again only when `status` changes.                                                                                       |
+| `previews[previewDeploymentId]` | `{ repo, githubId, environment, gh: [ids], tries? }`                                  | Live previews, so they can be cleaned up when Dokploy removes them.                                                                                                                          |
+| `pending[key]`                  | `{ repo, githubId, sha, gh, check, checkName, environment, at, stoppedAt? }`          | In-progress checks posted before Dokploy wrote a record. Key `<appId>\|prod` or `<appId>\|pr<n>`.                                                                                            |
+| `domainsBaselined`              | bool                                                                                  | Set on the first tick with a domain feature on.                                                                                                                                              |
+| `domains[domainId]`             | `{ appId, host, origin, filled?, fillTries?, monitor?, monitorId?, created?, name? }` | Application domains. `origin: "existing"` is never touched; `created` is true only for monitors the bridge made, and only those are ever deleted.                                            |
+
+Two things are deliberately not in the state: GitHub installation tokens (re-minted after a restart) and what the bridge learned about permissions (it learns again, and says so again, which is what an owner who just granted a permission wants).
+
+## The HTTP clients
+
+Both clients live in `src/clients.mjs`, are created with an injectable `fetchImpl`, time out every request after 30 seconds (`AbortSignal.timeout`), send a descriptive `User-Agent`, and throw an `HttpError` carrying `.status`. Feature code branches on `.status`, never on message text.
+
+**Dry run.** Both clients check `cfg.dryRun` for anything that isn't a `GET`: the request is logged instead of sent. `dk()` returns `null`, and `gh()` returns `{ id: -1 }`, `{ id: -2 }`, … (or `null` for a `DELETE`), so the feature code runs its whole path, including recording ids in the state. That is why a dry run needs a throwaway data directory.
+
+### `dk(method, path, body)`: Dokploy
+
+Calls `<DOKPLOY_URL>/api/<path>` with the `x-api-key` header. A network failure becomes an error that says to put the bridge on Dokploy's Docker network (the cause in almost every first install); a 401 or 403 adds "is DOKPLOY_API_KEY valid?".
+
+### `gh(githubId, method, path, body)`: GitHub as Dokploy's App
+
+A Dokploy server can have several GitHub providers, so every call names the provider (`githubId`, from the app). `token(githubId)`:
+
+1. `GET github.one?githubId=…` once per provider, for its App id, installation id, private key and URL. Only owner and admin API keys get the private key; without it the error says so.
+2. Picks the API base: `GITHUB_API_URL` if set, `https://api.github.com` for github.com, otherwise `<githubUrl>/api/v3` (GitHub Enterprise Server).
+3. Builds an RS256 JWT by hand with `node:crypto` (`iat` one minute in the past for clock skew, `exp` nine minutes ahead, `iss` the App id; GitHub refuses JWTs valid for more than ten minutes) and exchanges it at `POST /app/installations/<id>/access_tokens`.
+4. Caches the installation token for 50 minutes (GitHub issues them for 60).
+
+Every request then carries the token and `x-github-api-version: 2022-11-28`. A 403 whose body says "not accessible by integration" (a permission the App lacks) gets a pointer to the README's permission table.
+
+## Reporting deployments and checks
+
+`syncApp(ctx, a, baseline)` handles one app whose source is GitHub (`sourceType: "github"` with `githubId`, `owner` and `repository`; other sources are skipped).
+
+### Production and previews
+
+For production it uses the environment `ENVIRONMENT_PRODUCTION`, a non-transient environment, the app's first application domain as the URL, and the check `CHECK_NAME_PRODUCTION`. For each preview from `GET previewDeployment.all` it uses `ENVIRONMENT_PREVIEW` with `{pr}` filled in, a transient environment, the preview's own domain, and `CHECK_NAME_PREVIEW`. Every deployment in each list goes through `report()`.
+
+On the baseline tick, deployments that have finished are recorded as `{ status, skipped: true }` without reporting anything, so GitHub isn't flooded with history and no check lands on an old commit. A deployment that is still running on the baseline tick is reported, because it is new work.
+
+### `report(ctx, a, dep, opts)`
+
+1. **Which commit.** `shaOf(dep)` finds `Hash: <sha>` or `Commit: <sha>` in the deployment's description (which one depends on the Dokploy version and whether the build is done). A deployment without one is a manual deploy or a rollback; it is skipped, and logged once (`noted`) instead of silently.
+2. **Only changes.** If the recorded status equals the current one, nothing is sent.
+3. **Adopt an in-progress check** (see the next section) posted for the same repository, commit and check name before Dokploy wrote this record.
+4. **GitHub Deployment** (`GITHUB_DEPLOYMENTS`). The first time, `POST /repos/{r}/deployments` with `ref: <sha>`, the environment, `transient_environment`/`production_environment`, `required_contexts: []` (GitHub must not wait for other checks) and `auto_merge: false`. The id is saved _before_ the status is posted, so a crash in between never creates a second deployment. Then a deployment status from Dokploy's: `running → in_progress`, `done → success`, `error → failure`, `cancelled → error`, with `auto_inactive: true` (an older success in the same environment becomes inactive), the dashboard link as `log_url`, and on success the live URL as `environment_url`, which is the **View deployment** button on a pull request.
+5. **Check run** (`GITHUB_CHECKS`). `POST /repos/{r}/check-runs` the first time, `PATCH` afterwards, with `external_id` = Dokploy's deployment id, `details_url` the dashboard, `status: in_progress` while building or `completed` with `success`, `failure` or `cancelled`. The body comes from `checkOutput()`:
+   - a table: URL, environment, short commit, build-and-deploy time (`fmtDuration`), a link to the deployment in Dokploy
+   - on success: "Live at …" and, in a collapsed `<details>`, the last `LOG_TAIL_LINES_SUCCESS` lines of the build log
+   - on failure: Dokploy's error message (first line in the title, up to 4,000 characters in the body) and the last `LOG_TAIL_LINES_FAILURE` lines of the log
+6. **Commit status fallback.** If the App lacks the Checks permission, the first 403 sets `flags.checksUnavailable`, logs it once, and from then until the bridge restarts it posts plain commit statuses (`POST /repos/{r}/statuses/{sha}`, context = the check name). The fallback also closes a pending status that an older version of the bridge left on the same commit.
+7. Record `{ gh, check, repo, sha, checkName, status, at }`, save, log one line.
+
+`logTail()` reads at most the last 256 KB of the log file (`dep.logPath`) with a positioned read, so a huge log costs the same as a small one. It strips ANSI codes, masks secrets (see [Security](#security)), keeps the last N lines, and caps the result at 60,000 characters (GitHub's check text limit is 65,535). When the logs aren't mounted, the check says so instead of failing.
+
+## Builds Dokploy hasn't recorded yet
+
+Some Dokploy versions write the deployment record only when the build ends. Without help, the check would appear only after the build, which defeats a check that "spins while it builds".
+
+So when the app reports `applicationStatus: "running"` (or a preview `previewStatus: "running"`) and no running deployment with a commit exists, `syncApp()` asks GitHub which commit is being built: the branch head for production (`GET /repos/{r}/commits/{branch}`), the pull request's head for a preview (`GET /repos/{r}/pulls/{n}`). If no finished deployment of that commit exists, `markBuilding()` posts an in-progress GitHub deployment and check (or a pending status) and records it in `pending[<appId>|prod]` or `pending[<appId>|pr<n>]`.
+
+- If the same commit is already pending, nothing happens. If another commit is pending under the same key, that one is closed as "Superseded by a newer commit".
+- When Dokploy's record appears, `report()` finds the pending entry by repository, commit and check name, takes over its deployment and check ids, and deletes it. The spinning check becomes the finished one, rather than a second check.
+- `settleStale()` guarantees an end. When the app stops building, the pending entry gets `stoppedAt`. If no record has adopted it `PENDING_TIMEOUT_MS` (2 minutes) later, `closePending()` completes it: `failure` if the app's status is `error`, otherwise `neutral` with "Build ended without a Dokploy deployment record". If the app starts building again in the meantime, `stoppedAt` is cleared.
+
+An in-progress check for a preview is added to that preview's list of GitHub deployment ids at once, so cleanup finds it even if Dokploy never records the build.
+
+## Cleaning up closed pull requests
+
+When a pull request closes, Dokploy removes its preview. GitHub keeps the preview's deployments, and the Deployments sidebar fills with dead previews. `src/cleanup.mjs` removes them (`PREVIEW_CLEANUP`).
+
+- **`retireRemovedPreviews()`**: every preview in the state for this repository that Dokploy no longer lists. Its environment name is in the record (older records find it from their first GitHub deployment). After 5 failed attempts (`tries`) the record is dropped, so a permanently failing cleanup can't retry forever.
+- **`retirePreviewEnv()`**: lists the environment's deployments 100 at a time, marks each `inactive` (GitHub refuses to delete an active deployment) and deletes it. It re-reads page 1 every round, because deleting shifts the pages, and stops after 20 rounds or a round that deleted nothing. Then it deletes the empty environment (`DELETE /repos/{r}/environments/{name}`), which needs the Administration permission. A 403 there is expected, not an error: the bridge logs once how to grant it or silence it, and the empty environment stays under Settings → Environments.
+- **`sweepOrphans()`**: once per repository per start, it lists up to 1,000 of the repository's deployments, and retires every environment that matches the preview name pattern (`previewEnvPattern()` turns `Preview (PR #{pr})` into an anchored regular expression) but belongs to no live preview. This catches previews closed while the bridge was down, or before it existed.
+
+With cleanup off, records of removed previews are still dropped, so the state doesn't grow.
+
+## New apps
+
+Apps first seen after the bridge's first run can get settings from `NEW_APP_*` variables. There is deliberately no template app: what new apps get is visible in one place, the environment.
+
+`applyNewAppSettings()` (`src/newapps.mjs`) applies each part once, with one `application.update`:
+
+- **Rollbacks** (`NEW_APP_ROLLBACK_REGISTRY`) as soon as the app appears. The value may be a registry's id or its name; `registry.all` resolves it once per start (cached in `flags.registryId`). A name that matches nothing is logged once and the part is marked done.
+- **Build type** (`NEW_APP_BUILD_TYPE`) as soon as the app appears, and only over Dokploy's default (`nixpacks`). A type the owner already picked is theirs.
+- **Preview settings** (`NEW_APP_PREVIEWS`, wildcard domain, HTTPS, certificate, limit, collaborators only) once the app deploys from GitHub. Previews need GitHub, and the repository is often connected a little after the app is created, so this part waits; the others don't.
+
+Each part moves from `pending` to `done` whether or not there was anything to set, so changing a variable later never affects apps that already passed.
+
+`followUpNewApp()` (`src/previews.mjs`) keeps previews working without the owner touching them:
+
+- **Preview port** (`PREVIEW_PORT_SYNC`). Dokploy keeps a preview port separate from the app's domains, so a preview can listen on the wrong port. Once the app has its first application domain, the preview port is set to that domain's port, once. If `NEW_DOMAIN_PORT_FROM_DOCKERFILE` later corrects the domain's port, `previewPortSynced` is reset, so the preview follows.
+- **Preview environment** (`PREVIEW_ENV_INHERIT`). Previews start with empty environment variables, so most apps crash in a preview. While the preview variables are empty, or still exactly what the bridge last wrote (`previewEnvWritten`), they are set to the production variables. The moment the owner writes their own, the bridge stops.
+
+## Domains and uptime monitors
+
+`syncDomains()` (`src/domains.mjs`) runs when `KUMA_URL` or any `NEW_DOMAIN_*` setting is set. Its first tick records every existing application domain as `origin: "existing"` and does nothing else. After that, a domain the bridge hasn't seen is new.
+
+**Settings** (`fillDomain()`), once per new domain:
+
+- `NEW_DOMAIN_HTTPS` and `NEW_DOMAIN_CERTIFICATE` where they differ from the domain's values.
+- `NEW_DOMAIN_PORT_FROM_DOCKERFILE`, for Dockerfile builds from GitHub. It reads the Dockerfile from the app's branch (`GET /repos/{r}/contents/<buildPath>/<dockerfile>?ref=<branch>`), and `exposedPort()` finds the first port of the last `EXPOSE` in the stage that is built: the last stage, or the one named by `dockerBuildStage`. Backslash continuations are joined first, and an `EXPOSE` in an earlier stage is ignored. If the repository isn't connected yet, it waits.
+- The patch goes through `domainUpdate()`, because Dokploy's `domain.update` validates the whole domain: `host` and `customCertResolver` must be sent even when unchanged, and `https` needs a `certificateType`.
+- A failure is retried on the next tick, up to 5 times (`fillTries`), then given up with a log line.
+
+**Monitors** wait for the settings (so the monitor gets the final scheme and port) and for the app to have deployed once (so it doesn't start red):
+
+- If any Kuma monitor's URL already has the domain's host, the bridge records it with `created: false` and leaves it alone. It is never edited or deleted.
+- Otherwise `monitorFor()` builds a monitor with the fields Kuma's own form sends. The name is the app's (or `monitor:` from its description), with the host added when an app has several domains. The URL is the domain plus its path plus `health:` from the description. `keyword:` makes it a keyword monitor. Notifications are those named in `KUMA_MONITOR_NOTIFICATIONS`, or Kuma's defaults. `monitor: off` in the description means no monitor.
+- A domain renamed in Dokploy (same id, new host) has its old monitor deleted and a new one made.
+
+**Removal.** A domain is gone when its app was read this tick without it, or its app no longer exists in Dokploy at all. Apps that failed to load or are ignored keep their records, so a Dokploy hiccup can't delete monitors. Monitors the bridge created are deleted, and the record removed. If more than `KUMA_MAX_DELETES_PER_TICK` (default 3) would be deleted at once, nothing is deleted and it says so once: a mass deletion is far more likely to be a bug or a misread API answer than an owner deleting four apps in ten seconds.
+
+Kuma is connected only when a tick has monitor work, and closed at the end of it.
+
+## The Uptime Kuma client
+
+Kuma 1.x has no REST API for monitors. Its web page does everything over Socket.IO, so `createKuma()` (`src/kuma.mjs`) speaks just enough of that protocol, Engine.IO v4 frames over Node's built-in `WebSocket`, to need no library:
+
+| Frame              | Meaning                                                     |
+| ------------------ | ----------------------------------------------------------- |
+| `0{…}`             | Engine.IO open; the client answers `40` (Socket.IO connect) |
+| `40`               | connected                                                   |
+| `2` / `3`          | ping / pong; pings are answered at once                     |
+| `42[event, …]`     | an event pushed by the server                               |
+| `42<id>[event, …]` | an event from the client that expects an acknowledgement    |
+| `43<id>[result]`   | the acknowledgement                                         |
+
+`connect()` opens `ws(s)://<KUMA_URL>/socket.io/?EIO=4&transport=websocket`, waits for the connect frame, emits `login`, and then waits for the `monitorList` and `notificationList` events Kuma pushes after a login. Every pushed event's latest payload is kept, and `waitFor(name)` resolves on it with a 10-second timeout. `call(event, …)` sends with a fresh id, waits up to 20 seconds for the acknowledgement, and turns `{ ok: false, msg }` into an error. If the socket closes, every waiting call is resolved with `ok: false`, so nothing hangs. A user with two-factor authentication gets `tokenRequired`, and the error says to use a user without it.
+
+In a dry run, `add` and `deleteMonitor` are logged and answered with fake ids; the login and the reads still happen, so a dry run shows which monitors already exist.
+
+## Security
+
+- **What the bridge holds.** The Dokploy API key (it can do anything in Dokploy) and, in memory, Dokploy's GitHub App private key and installation tokens. The container listens on no port and the README says not to expose it.
+- **Least surprise on GitHub.** The bridge uses only the permissions in the README table, and works with less: no Checks means commit statuses, no Administration means empty environments stay.
+- **Secrets never reach GitHub unmasked.** Check output is public on public repositories, and build logs print environment variables more often than anyone intends. Everything taken from a log goes through `stripAnsi()` and `maskSecrets()`. `secretValues()` takes every `KEY=value` line of the app's environment, preview environment and build arguments, strips `export` and quotes, keeps values of 6 characters or more (shorter ones would mask ordinary words), and sorts them longest first, so a secret that contains another is masked whole. `LOG_TAIL_LINES_*=0` turns log tails off for builds that print other secrets.
+- **Nothing destructive by default to what the owner made.** Existing apps, domains and deployments are recorded and left alone; only monitors and preview environments the bridge can tell are its own are deleted, and monitor deletions are capped per tick.
+- **The image** holds `package.json` and `src/` only, with no dependencies to audit. It runs as root only to read Dokploy's root-owned build logs.
+
+## Outside programs and their quirks
+
+Every quirk below is something the code depends on. Re-check it when the program changes.
+
+**Dokploy** (its API is not a stable public API):
+
+- Projects list applications directly or under environments, depending on the version.
+- The commit is only in the deployment's description, as `Hash: <sha>` while running or `Commit: <sha>` when done.
+- Some versions write the deployment record only when the build ends (hence `pending`).
+- Build logs are files at `deployment.logPath` on the host, readable only with `/etc/dokploy/logs` mounted at the same path.
+- `domain.update` validates the whole domain (hence `domainUpdate()`).
+- The default build type of a new app is `nixpacks`.
+
+**GitHub**: app JWTs may live at most 10 minutes; installation tokens 60. A deployment must be `inactive` before it can be deleted. Deleting an environment needs Administration: write.
+
+**Uptime Kuma 1.23**: no REST API for monitors; deleting a monitor removes it from status pages (a foreign-key cascade), so the bridge never edits status pages (`saveStatusPage` replaces every group on a page, too risky to do unattended); a user with 2FA can't sign in unattended.
+
+### Endpoints used
+
+| Dokploy                     | For                                           |
+| --------------------------- | --------------------------------------------- |
+| `GET project.all`           | Listing apps                                  |
+| `GET application.one`       | The full app                                  |
+| `GET previewDeployment.all` | An app's previews                             |
+| `GET github.one`            | The GitHub App's credentials                  |
+| `GET registry.all`          | Resolving `NEW_APP_ROLLBACK_REGISTRY` by name |
+| `POST application.update`   | New-app settings, preview port, preview env   |
+| `POST domain.update`        | `NEW_DOMAIN_*` settings                       |
+
+| GitHub                                                        | For                                   | Permission                    |
+| ------------------------------------------------------------- | ------------------------------------- | ----------------------------- |
+| `POST/GET/DELETE /repos/{r}/deployments`, `POST …/statuses`   | Deployments, cleanup                  | Deployments: write            |
+| `POST/PATCH /repos/{r}/check-runs`                            | Checks                                | Checks: write                 |
+| `POST /repos/{r}/statuses/{sha}`                              | Fallback without checks               | Commit statuses: write        |
+| `GET /repos/{r}/commits/{branch}`, `GET /repos/{r}/pulls/{n}` | The commit being built                | Contents, Pull requests: read |
+| `DELETE /repos/{r}/environments/{name}`                       | Removing an empty preview environment | Administration: write         |
+| `GET /repos/{r}/contents/{path}`                              | The Dockerfile's `EXPOSE` port        | Contents: read                |
+
+| Uptime Kuma (Socket.IO events)                             | For                                   |
+| ---------------------------------------------------------- | ------------------------------------- |
+| `login`, then the pushed `monitorList`, `notificationList` | Signing in, finding existing monitors |
+| `add`, `deleteMonitor`                                     | Creating and deleting monitors        |
+
+## Infrastructure and deployment
+
+**Image.** `Dockerfile`: `node:24-alpine`, `package.json` and `src/` copied in (nothing to install), `DATA_DIR=/data` declared as a volume, `CMD ["node", "src/index.mjs"]`.
+
+**Health.** `HEALTHCHECK` runs `src/healthcheck.mjs` every 60 seconds. It is healthy when the heartbeat file (`/tmp/dokploy-bridge.heartbeat`) was written within 3 minutes, or 3 poll intervals if that is longer. Because the heartbeat is written only at the end of a tick that could list Dokploy's apps, "unhealthy" means "has not done its job for minutes", not "the process is alive": a bridge that can't reach Dokploy shows as unhealthy in Docker and Dokploy.
+
+**Running it.** Two supported ways, both on the Dokploy server:
+
+- `docker-compose.yml`: builds the image, joins the external `dokploy-network` (so `http://dokploy:3000` resolves), keeps `/data` in a named volume, and mounts `/etc/dokploy/logs` read-only for log tails.
+- As a Dokploy application built from the Dockerfile, with a bind mount for `/data`. Its preview deployments must stay off: **two bridges must never run at once**, or every check and deployment is reported twice.
+
+**Configuration** is environment variables only (`.env.example` lists them all with defaults). **Observing** it is its log (one line per thing it does, `LOG_LEVEL=debug` for more) and the GitHub UI itself.
+
+**Updating** is pulling and rebuilding. Keeping `/data` is what keeps it from treating everything as new.
+
+## Testing and CI
+
+All tests are in `tests/` and run with Node's built-in `node:test`, so there is nothing to install for them and no service to start. See [tests/README.md](tests/README.md).
+
+- **Unit tests** (`tests/unit/`, one file per module). A context from `ctxWith()` with an in-memory store, a recording log, a scriptable Dokploy function and `fakeGitHub()`, an in-memory GitHub that stores deployments, statuses, check runs and environments, logs every call, and simulates a missing permission with `forbid: [[method, /path/]]`. Tests assert on what GitHub ended up with rather than exact call sequences. `core.test.mjs` covers the plumbing: the state file (atomic writes, a damaged file refused), the logger, both HTTP clients (headers, dry run, the API base for GitHub Enterprise, token caching, the JWT's lifetime, the error hints), `tick()`'s reading of both Dokploy shapes, per-app error isolation, and the health check run as a real process.
+- **End to end** (`tests/e2e/bridge.test.mjs`): one local HTTP server plays Dokploy and a GitHub Enterprise API, and two real ticks run through the real clients: the baseline, then a new deployment that must be reported. It checks the API key header and verifies the GitHub App JWT's signature against a freshly generated key.
+- **Image** (`tests/image.test.sh`): builds the image and checks that it refuses to start without an API key, explains a bad setting, holds only `package.json` and `src/`, declares `/data` and its health check, and that one pass against an unreachable Dokploy fails with the network hint.
+
+**CI** is the shared pipeline ([prabhask5/standards](https://github.com/prabhask5/standards)) with this repository's stages in `tests/ci.toml`: `static` (Prettier, ESLint, Markdown links), `unit` (`pnpm test`) and `image`. Every test file must be covered by a stage, so a new test can't silently go unrun. A failing stage is retried once, and a pass on retry is reported as flaky. The `ci / required` check gates merges into `main`, which takes squash-merged pull requests only. The pre-push hook runs Prettier and ESLint.
+
+## Decisions
+
+- **Polling, not webhooks.** Dokploy has no outgoing webhooks for deploy status, and polling needs no inbound port or per-repository setup. Ten seconds is fast enough for a check to feel live. The cost is a few requests to Dokploy every ten seconds and up to ten seconds of delay.
+- **Dokploy's GitHub App, not a new one.** It is already installed on the right repositories with most of the right access, so there is nothing for the owner to create. The cost: the bridge needs an owner or admin API key to read the App's key, and the owner grants a few extra permissions to that App.
+- **Baseline on the first run.** Reporting history would flood GitHub and might post checks on old commits; only new work is reported. The same rule protects existing apps and domains from settings meant for new ones.
+- **Delete closed previews, don't only mark them inactive.** Inactive deployments still crowd the Deployments sidebar, and a closed pull request should leave no trace there.
+- **No dependencies.** Node 22 has `fetch`, `WebSocket` and RS256 signing built in. A hand-rolled JWT and a 120-line Socket.IO client cost less than a dependency tree in a process that holds a deployment platform's admin key.
+- **One JSON file, not a database.** The state is small (a record per deployment and domain), is read once and rewritten atomically, and an owner can read and edit it. Records of old deployments are kept: a GitHub deployment id has to be remembered for as long as Dokploy might change that deployment's status.
+- **`NEW_APP_*` variables, not a template app.** Earlier versions copied a template app's settings to new apps. It was hard to see what new apps would get. Explicit variables, each optional, replaced it.
+
+## Limits and future work
+
+- GitHub only, and Dokploy **applications** only: Docker Compose services aren't handled.
+- Dokploy's API isn't a stable public API, so field names can change between versions; reading both shapes is how the bridge copes today.
+- Uptime Kuma 1.23's Socket.IO events aren't a public API either; 2.x may differ.
+- Build-log tails need the bridge on the server where builds run.
+- `state.reported` grows with every deployment. At a few hundred bytes per record it would take a very busy server years to matter; pruning records of deployments Dokploy no longer lists would be the fix.
+- Work is sequential. With hundreds of apps a tick would take longer than the interval; processing apps with a small concurrency limit would be the first change.
+
+## Glossary
+
+- **Tick**: one pass of the main loop over every app.
+- **Baseline**: the first tick, which records what exists and changes nothing; also an app or domain that existed by then.
+- **New app / new domain**: one first seen after the baseline; the only kind the bridge changes.
+- **Pending check**: an in-progress check posted for a build Dokploy hasn't recorded yet, adopted or closed later.
+- **Preview**: a Dokploy preview deployment of a pull request, with its own domain and GitHub environment (`Preview (PR #n)`).
+- **Orphan sweep**: the once-per-start search for preview environments with no live preview.
+- **Provider**: a GitHub connection in Dokploy (`githubId`), with its App id, installation id and private key.

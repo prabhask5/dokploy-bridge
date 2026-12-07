@@ -48,7 +48,7 @@ This document explains every part at the level of real function names. The rules
  │                                             └───┬─────────┬───┘  │
  │  ┌──────────────┐  Socket.IO over WebSocket     │         │      │
  │  │ Uptime Kuma  │◀──────────────────────────────┘         │      │
- │  │ (optional)   │  login, add, deleteMonitor              │      │
+ │  │ (optional)   │  login, add, pause/resume, delete       │      │
  │  └──────────────┘                                         │      │
  └───────────────────────────────────────────────────────────┼──────┘
                                                              │ HTTPS, as Dokploy's GitHub App
@@ -60,7 +60,7 @@ This document explains every part at the level of real function names. The rules
 - **dokploy-bridge**: one Node.js process (ES modules, plain JavaScript), in a container on the Dokploy server. It listens on no port.
 - **Dokploy**: the deployment platform. The bridge reads its tRPC-style REST API with an owner or admin API key, and reads its build logs from disk when they are mounted.
 - **GitHub**: where deployments and checks appear. The bridge signs in as the GitHub App Dokploy created when GitHub was connected.
-- **Uptime Kuma** (optional): the bridge creates and deletes monitors through the same Socket.IO events Kuma's web page uses.
+- **Uptime Kuma** (optional): the bridge creates, pauses, resumes and deletes monitors through the same Socket.IO events Kuma's web page uses.
 
 **Tech stack:** Node.js ≥ 22.18 (built-in `fetch`, `WebSocket`, `crypto`, `node:test`), no runtime dependencies, Prettier and ESLint as dev tools, the `node:24-alpine` image. Targets Dokploy's current API (both the older and newer project shapes) and Uptime Kuma 1.23.
 
@@ -131,15 +131,15 @@ Settings from versions that copied a template app's settings (`TEMPLATE_APP`, `D
 
 **The shape is a compatibility promise** to running installs: fields are added, never renamed or repurposed.
 
-| Key                             | Shape                                                                                 | Meaning                                                                                                                                                                                      |
-| ------------------------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `baselined`                     | bool                                                                                  | Set after the first tick. On that tick existing deployments are recorded with `skipped: true` and not reported.                                                                              |
-| `apps[applicationId]`           | `{ baseline, newApp, previewPortSynced, previewEnvWritten, defaults? }`               | `baseline: true`: the app existed before the bridge and nothing here touches it. `newApp: { rollback, previews, build }`, each `pending`, `done` or `n/a`. `defaults` is legacy and ignored. |
-| `reported[deploymentId]`        | `{ gh, check, repo, sha, checkName, status, at, skipped?, noted? }`                   | Dokploy deployment → GitHub deployment id and check run id. Reported again only when `status` changes.                                                                                       |
-| `previews[previewDeploymentId]` | `{ repo, githubId, environment, gh: [ids], tries? }`                                  | Live previews, so they can be cleaned up when Dokploy removes them.                                                                                                                          |
-| `pending[key]`                  | `{ repo, githubId, sha, gh, check, checkName, environment, at, stoppedAt? }`          | In-progress checks posted before Dokploy wrote a record. Key `<appId>\|prod` or `<appId>\|pr<n>`.                                                                                            |
-| `domainsBaselined`              | bool                                                                                  | Set on the first tick with a domain feature on.                                                                                                                                              |
-| `domains[domainId]`             | `{ appId, host, origin, filled?, fillTries?, monitor?, monitorId?, created?, name? }` | Application domains. `origin: "existing"` is never touched; `created` is true only for monitors the bridge made, and only those are ever deleted.                                            |
+| Key                             | Shape                                                                                          | Meaning                                                                                                                                                                                                      |
+| ------------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `baselined`                     | bool                                                                                           | Set after the first tick. On that tick existing deployments are recorded with `skipped: true` and not reported.                                                                                              |
+| `apps[applicationId]`           | `{ baseline, newApp, previewPortSynced, previewEnvWritten, defaults? }`                        | `baseline: true`: the app existed before the bridge and nothing here touches it. `newApp: { rollback, previews, build }`, each `pending`, `done` or `n/a`. `defaults` is legacy and ignored.                 |
+| `reported[deploymentId]`        | `{ gh, check, repo, sha, checkName, status, at, skipped?, noted? }`                            | Dokploy deployment → GitHub deployment id and check run id. Reported again only when `status` changes.                                                                                                       |
+| `previews[previewDeploymentId]` | `{ repo, githubId, environment, gh: [ids], tries? }`                                           | Live previews, so they can be cleaned up when Dokploy removes them.                                                                                                                                          |
+| `pending[key]`                  | `{ repo, githubId, sha, gh, check, checkName, environment, at, stoppedAt? }`                   | In-progress checks posted before Dokploy wrote a record. Key `<appId>\|prod` or `<appId>\|pr<n>`.                                                                                                            |
+| `domainsBaselined`              | bool                                                                                           | Set on the first tick with a domain feature on.                                                                                                                                                              |
+| `domains[domainId]`             | `{ appId, host, origin, filled?, fillTries?, monitor?, monitorId?, created?, name?, paused? }` | Application domains. `origin: "existing"` is never touched; `created` is true only for monitors the bridge made, and only those are ever deleted or paused; `paused` is true while the bridge has paused it. |
 
 Two things are deliberately not in the state: GitHub installation tokens (re-minted after a restart) and what the bridge learned about permissions (it learns again, and says so again, which is what an owner who just granted a permission wants).
 
@@ -244,6 +244,7 @@ Each part moves from `pending` to `done` whether or not there was anything to se
 - If any Kuma monitor's URL already has the domain's host, the bridge records it with `created: false` and leaves it alone. It is never edited or deleted.
 - Otherwise `monitorFor()` builds a monitor with the fields Kuma's own form sends. The name is the app's (or `monitor:` from its description), with the host added when an app has several domains. The URL is the domain plus its path plus `health:` from the description. `keyword:` makes it a keyword monitor. Notifications are those named in `KUMA_MONITOR_NOTIFICATIONS`, or Kuma's defaults. `monitor: off` in the description means no monitor.
 - A domain renamed in Dokploy (same id, new host) has its old monitor deleted and a new one made.
+- With `KUMA_PAUSE_STOPPED=true`, a monitor the bridge made is paused (`pauseMonitor`, `paused: true`) while its app is stopped, and resumed when the app runs again; a stopped app gets no new monitor until it runs. Stopped means `applicationStatus: "idle"` (Dokploy's Stop sets it; Start sets `"done"`) or `replicas: 0`. Only monitors the bridge paused are resumed, so one you paused by hand stays paused, and monitors it did not make are never touched. Off by default, so a stopped app keeps alerting as before.
 
 **Removal.** A domain is gone when its app was read this tick without it, or its app no longer exists in Dokploy at all. Apps that failed to load or are ignored keep their records, so a Dokploy hiccup can't delete monitors. Monitors the bridge created are deleted, and the record removed. If more than `KUMA_MAX_DELETES_PER_TICK` (default 3) would be deleted at once, nothing is deleted and it says so once: a mass deletion is far more likely to be a bug or a misread API answer than an owner deleting four apps in ten seconds.
 
@@ -264,7 +265,7 @@ Kuma 1.x has no REST API for monitors. Its web page does everything over Socket.
 
 `connect()` opens `ws(s)://<KUMA_URL>/socket.io/?EIO=4&transport=websocket`, waits for the connect frame, emits `login`, and then waits for the `monitorList` and `notificationList` events Kuma pushes after a login. Every pushed event's latest payload is kept, and `waitFor(name)` resolves on it with a 10-second timeout. `call(event, …)` sends with a fresh id, waits up to 20 seconds for the acknowledgement, and turns `{ ok: false, msg }` into an error. If the socket closes, every waiting call is resolved with `ok: false`, so nothing hangs. A user with two-factor authentication gets `tokenRequired`, and the error says to use a user without it.
 
-In a dry run, `add` and `deleteMonitor` are logged and answered with fake ids; the login and the reads still happen, so a dry run shows which monitors already exist.
+In a dry run, `add`, `pauseMonitor`, `resumeMonitor` and `deleteMonitor` are logged and answered with fake ids; the login and the reads still happen, so a dry run shows which monitors already exist.
 
 ## Security
 
@@ -316,6 +317,7 @@ Every quirk below is something the code depends on. Re-check it when the program
 | ---------------------------------------------------------- | ------------------------------------- |
 | `login`, then the pushed `monitorList`, `notificationList` | Signing in, finding existing monitors |
 | `add`, `deleteMonitor`                                     | Creating and deleting monitors        |
+| `pauseMonitor`, `resumeMonitor` (the monitor's id)         | Pausing while the app is stopped      |
 
 ## Infrastructure and deployment
 

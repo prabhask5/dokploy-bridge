@@ -1,6 +1,7 @@
 // Application domains added after this feature first ran:
 //  - NEW_DOMAIN_* settings are applied once (HTTPS, certificate, port from the Dockerfile)
 //  - an Uptime Kuma monitor is created once the app has deployed
+//  - that monitor is paused while the app is stopped and resumed when it runs again (KUMA_PAUSE_STOPPED)
 //  - that monitor is deleted when the domain or its app is removed
 // Domains that already existed are recorded and left alone, and so are monitors made by hand.
 import {
@@ -19,6 +20,9 @@ const appDomains = (a) =>
 
 const hasDeployed = (a) =>
   a.applicationStatus === "done" || (a.deployments || []).some((d) => d.status === "done");
+
+// Dokploy's Stop sets "idle" (Start sets "done"); an app scaled to no replicas is stopped too.
+export const isStopped = (a) => a.applicationStatus === "idle" || a.replicas === 0;
 
 export const hasDomainSettings = (cfg) =>
   cfg.newDomain.https !== undefined ||
@@ -76,13 +80,24 @@ export async function syncDomains(ctx, apps, listed) {
       if (rec.host !== d.host) {
         // Renamed in Dokploy: replace our monitor for the old name.
         if (rec.created && rec.monitorId) kumaWork.push({ kind: "delete", rec: { ...rec }, a });
-        Object.assign(rec, { host: d.host, monitorId: undefined, created: undefined });
+        Object.assign(rec, {
+          host: d.host,
+          monitorId: undefined,
+          created: undefined,
+          paused: undefined,
+        });
         if (rec.monitor !== "n/a") rec.monitor = "pending";
         store.save();
       }
+      const stopped = cfg.kuma.pauseStopped && isStopped(a);
       // The monitor waits for the settings above, so it gets the final scheme and port.
-      if (cfg.kuma.url && rec.monitor === "pending" && rec.filled && hasDeployed(a))
+      if (cfg.kuma.url && rec.monitor === "pending" && rec.filled && hasDeployed(a) && !stopped)
         kumaWork.push({ kind: "create", rec, a, d });
+      // Only monitors the bridge made are paused, and only ones it paused are resumed.
+      if (cfg.kuma.url && cfg.kuma.pauseStopped && rec.created && rec.monitorId) {
+        if (stopped && !rec.paused) kumaWork.push({ kind: "pause", rec, a });
+        else if (!stopped && rec.paused) kumaWork.push({ kind: "resume", rec, a });
+      }
     }
   }
 
@@ -116,7 +131,15 @@ export async function syncDomains(ctx, apps, listed) {
       const label = w.a ? `[${w.a.name}] ` : "";
       try {
         if (w.kind === "create") await createMonitor(ctx, kuma, w.a, w.d, w.rec);
-        else {
+        else if (w.kind === "pause") {
+          await kuma.call("pauseMonitor", w.rec.monitorId);
+          w.rec.paused = true;
+          log.info(`${label}app stopped: monitor for ${w.rec.host} paused`);
+        } else if (w.kind === "resume") {
+          await kuma.call("resumeMonitor", w.rec.monitorId);
+          w.rec.paused = false;
+          log.info(`${label}app running again: monitor for ${w.rec.host} resumed`);
+        } else {
           await kuma.call("deleteMonitor", w.rec.monitorId);
           log.info(`${label}monitor for ${w.rec.host} deleted`);
           if (w.id) delete state.domains[w.id];

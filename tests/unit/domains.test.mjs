@@ -49,6 +49,11 @@ function fakeKuma({ monitors = [] } = {}) {
         db.monitors.push({ id, ...args[0] });
         return { ok: true, monitorID: id };
       }
+      if (event === "pauseMonitor" || event === "resumeMonitor") {
+        const m = db.monitors.find((x) => x.id === args[0]);
+        m.active = event === "resumeMonitor";
+        return { ok: true };
+      }
       if (event === "deleteMonitor") {
         db.monitors = db.monitors.filter((m) => m.id !== args[0]);
         return { ok: true };
@@ -349,4 +354,62 @@ test("a failing domain update is retried, then given up, and the monitor waits f
   await run([a]);
   assert.equal(calls, 5, "not retried after giving up");
   assert.equal(db.calls.filter((c) => c[0] === "add").length, 1);
+});
+
+test("with KUMA_PAUSE_STOPPED a monitor the bridge made is paused while its app is stopped", async () => {
+  const { run, db, state } = setup({ ...KUMA, KUMA_PAUSE_STOPPED: "true" });
+  await run([stellar()]);
+  await run([stellar({ domains: [dom()] })]);
+  const id = state.domains.d1.monitorId;
+  const done = [{ status: "done" }];
+
+  // Dokploy's Stop: "idle"
+  await run([stellar({ applicationStatus: "idle", deployments: done, domains: [dom()] })]);
+  assert.deepEqual(db.calls.at(-1), ["pauseMonitor", id]);
+  assert.equal(state.domains.d1.paused, true);
+  await run([stellar({ applicationStatus: "idle", deployments: done, domains: [dom()] })]);
+  assert.equal(db.calls.filter((c) => c[0] === "pauseMonitor").length, 1, "paused once");
+
+  // Start
+  await run([stellar({ domains: [dom()] })]);
+  assert.deepEqual(db.calls.at(-1), ["resumeMonitor", id]);
+  assert.equal(state.domains.d1.paused, false);
+
+  // scaled to no replicas
+  await run([stellar({ replicas: 0, domains: [dom()] })]);
+  assert.deepEqual(db.calls.at(-1), ["pauseMonitor", id]);
+
+  // removed while stopped: deleted as before
+  await run([]);
+  assert.deepEqual(db.calls.at(-1), ["deleteMonitor", id]);
+  assert.equal(state.domains.d1, undefined);
+});
+
+test("a stopped app's own monitor is left alone, and none is created until it runs", async () => {
+  const mine = { id: 7, name: "Mine", url: "https://planner.example.com/" };
+  const { run, db, state } = setup({ ...KUMA, KUMA_PAUSE_STOPPED: "true" }, { monitors: [mine] });
+  await run([stellar()]);
+  await run([stellar({ domains: [dom()] })]);
+  assert.equal(state.domains.d1.created, false);
+  await run([stellar({ applicationStatus: "idle", domains: [dom()] })]);
+  assert.ok(!db.calls.some((c) => c[0] === "pauseMonitor"), "a monitor you made is yours");
+
+  const other = setup({ ...KUMA, KUMA_PAUSE_STOPPED: "true" });
+  await other.run([stellar()]);
+  const stopped = stellar({ replicas: 0, deployments: [{ status: "done" }], domains: [dom()] });
+  await other.run([stopped]);
+  assert.equal(other.db.connects, 0, "no monitor for an app that is stopped");
+  await other.run([stellar({ domains: [dom()] })]);
+  assert.equal(other.db.calls.filter((c) => c[0] === "add").length, 1);
+});
+
+test("without KUMA_PAUSE_STOPPED a stopped app's monitor is not touched", async () => {
+  const { run, db } = setup({ ...KUMA });
+  await run([stellar()]);
+  await run([stellar({ domains: [dom()] })]);
+  const calls = db.calls.length;
+  await run([
+    stellar({ applicationStatus: "idle", deployments: [{ status: "done" }], domains: [dom()] }),
+  ]);
+  assert.equal(db.calls.length, calls);
 });

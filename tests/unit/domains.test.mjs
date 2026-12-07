@@ -356,8 +356,8 @@ test("a failing domain update is retried, then given up, and the monitor waits f
   assert.equal(db.calls.filter((c) => c[0] === "add").length, 1);
 });
 
-test("with KUMA_PAUSE_STOPPED a monitor the bridge made is paused while its app is stopped", async () => {
-  const { run, db, state } = setup({ ...KUMA, KUMA_PAUSE_STOPPED: "true" });
+test("a monitor the bridge made is paused while its app is stopped", async () => {
+  const { run, db, state } = setup({ ...KUMA });
   await run([stellar()]);
   await run([stellar({ domains: [dom()] })]);
   const id = state.domains.d1.monitorId;
@@ -387,14 +387,14 @@ test("with KUMA_PAUSE_STOPPED a monitor the bridge made is paused while its app 
 
 test("a stopped app's own monitor is left alone, and none is created until it runs", async () => {
   const mine = { id: 7, name: "Mine", url: "https://planner.example.com/" };
-  const { run, db, state } = setup({ ...KUMA, KUMA_PAUSE_STOPPED: "true" }, { monitors: [mine] });
+  const { run, db, state } = setup({ ...KUMA }, { monitors: [mine] });
   await run([stellar()]);
   await run([stellar({ domains: [dom()] })]);
   assert.equal(state.domains.d1.created, false);
   await run([stellar({ applicationStatus: "idle", domains: [dom()] })]);
   assert.ok(!db.calls.some((c) => c[0] === "pauseMonitor"), "a monitor you made is yours");
 
-  const other = setup({ ...KUMA, KUMA_PAUSE_STOPPED: "true" });
+  const other = setup({ ...KUMA });
   await other.run([stellar()]);
   const stopped = stellar({ replicas: 0, deployments: [{ status: "done" }], domains: [dom()] });
   await other.run([stopped]);
@@ -403,8 +403,8 @@ test("a stopped app's own monitor is left alone, and none is created until it ru
   assert.equal(other.db.calls.filter((c) => c[0] === "add").length, 1);
 });
 
-test("without KUMA_PAUSE_STOPPED a stopped app's monitor is not touched", async () => {
-  const { run, db } = setup({ ...KUMA });
+test("with KUMA_PAUSE_STOPPED=false a stopped app's monitor is not touched", async () => {
+  const { run, db } = setup({ ...KUMA, KUMA_PAUSE_STOPPED: "false" });
   await run([stellar()]);
   await run([stellar({ domains: [dom()] })]);
   const calls = db.calls.length;

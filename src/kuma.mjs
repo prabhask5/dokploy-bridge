@@ -6,7 +6,7 @@
 // "42<id>[event, …]" event expecting an ack, "43<id>[result]" the ack.
 // Reads go through even in DRY_RUN; add and deleteMonitor are only logged.
 
-const WRITES = new Set(["add", "deleteMonitor"]);
+const WRITES = new Set(["add", "deleteMonitor", "pauseMonitor", "resumeMonitor"]);
 
 export function createKuma({ cfg, log, WebSocketImpl = globalThis.WebSocket }) {
   const base = cfg.kuma.url;

@@ -86,6 +86,8 @@ test("DRY_RUN logs writes instead of sending them; reads still go through", asyn
   const res = await kuma.call("add", { name: "Planner" });
   assert.ok(res.monitorID < 0);
   await kuma.call("deleteMonitor", 3);
+  await kuma.call("pauseMonitor", 3);
+  await kuma.call("resumeMonitor", 3);
   assert.deepEqual(
     seen.events.map((e) => e[0]),
     ["login"],

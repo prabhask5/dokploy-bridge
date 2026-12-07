@@ -20,7 +20,7 @@ A companion container for a self-hosted Dokploy: GitHub checks and Deployments f
 
 ## Rules
 
-- **Never surprise the owner.** What existed before the bridge (apps, deployments, domains, monitors made by hand) is recorded and left alone. New behaviour gets a setting whose default keeps the current behaviour: `src/config.mjs`, `.env.example` and the README's table.
+- **Never surprise the owner.** What existed before the bridge (apps, deployments, domains, monitors made by hand) is recorded and left alone. A setting is added in `src/config.mjs`, `.env.example` and the README's table.
 - **No runtime dependencies.** `src/` imports only `node:` modules; Prettier and ESLint are dev dependencies, and the image holds `package.json` and `src/` only.
 - **Every write respects `DRY_RUN`**: go through `dk()`, `gh()` or `kuma.call()`, never a raw `fetch`.
 - **A check must always end.** Whatever starts an `in_progress` check must leave a path to complete it: `report()`, or `settleStale()` after `PENDING_TIMEOUT_MS`.

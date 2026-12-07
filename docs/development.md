@@ -67,6 +67,6 @@ Monitors are only made for domains added after the domain feature's first pass, 
 
 1. Read the section of [ARCHITECTURE.md](../ARCHITECTURE.md) for the part you change.
 2. Write or change the test first (`tests/unit/<module>.test.mjs`), then the code.
-3. A new behaviour gets a setting whose default keeps the old behaviour: `src/config.mjs`, `.env.example` and the README's table.
+3. A new setting goes in `src/config.mjs`, `.env.example` and the README's table.
 4. Update ARCHITECTURE.md in the same pull request when how something works changes.
 5. Open a pull request. `ci / required` must be green before it can merge, and it is squash-merged.

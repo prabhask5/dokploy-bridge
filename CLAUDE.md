@@ -30,9 +30,8 @@ A companion container for a self-hosted Dokploy: GitHub checks and Deployments f
 - **Feature code never imports the clients**; it takes them from the context, which is how tests swap in fakes.
 - Branch on `HttpError.status`, never on message text.
 - Logging: `log.info` for what the owner should see, `log.debug` for detail, `log.once` for permission and configuration warnings.
-- **Tests live in `tests/`**, use `node:test`, and every file is covered by a stage in `tests/ci.toml` (CI fails otherwise). Never call real Dokploy, GitHub or Kuma from a test.
+- Tests use `node:test`. Never call real Dokploy, GitHub or Kuma from a test.
 - Update ARCHITECTURE.md in the same pull request as a change to how something works.
-- `pnpm format:check`, `pnpm lint` and `pnpm test` must pass; the pre-push hook runs the first two.
 
 ## Outside programs
 

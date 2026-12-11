@@ -31,7 +31,7 @@ function fakeKuma({ monitors = [] } = {}) {
       { id: 1, name: "Email", isDefault: true },
       { id: 2, name: "Pager", isDefault: false },
     ],
-    tags: [{ id: 1, name: "moi", color: "#4B5563" }],
+    tags: [{ id: 1, name: "other-tool", color: "#4B5563" }],
     calls: [],
     connects: 0,
   };
@@ -544,13 +544,14 @@ test("monitors of earlier domains, and ones it left alone, are taken over at the
   assert.equal(edits(old.db).length, 2);
 });
 
-test("a monitor tagged moi or manual, or described as moi's, is never taken over", async () => {
-  for (const mine of [
-    handMade({ tags: [{ name: "moi" }] }),
-    handMade({ tags: [{ name: "manual" }] }),
-    handMade({ description: "Managed by moi (web:planner)" }),
+test("a monitor with a kept tag, or described as another tool's, is never taken over", async () => {
+  for (const [env, mine] of [
+    [{}, handMade({ tags: [{ name: "manual" }] })],
+    [{ KUMA_KEEP_TAGS: "Ops, Other-Tool" }, handMade({ tags: [{ name: "other-tool" }] })],
+    [{}, handMade({ description: "Managed by other-tool (web:planner)" })],
+    [{}, handMade({ description: "Created by someone-else for planner" })],
   ]) {
-    const { run, db, state } = setup({ ...KUMA }, { monitors: [mine] });
+    const { run, db, state } = setup({ ...KUMA, ...env }, { monitors: [mine] });
     await run([stellar()]);
     await run([stellar({ domains: [dom()] })]);
     assert.deepEqual(edits(db), [], mine.description || mine.tags[0].name);
@@ -637,4 +638,13 @@ test("with KUMA_ADOPT=false the bridge only tags its own", async () => {
   assert.equal(state.domains.d1.created, false);
   assert.equal(state.domains.d1.monitorId, 19);
   assert.equal(db.monitors.find((x) => x.id === 19).interval, 300, "left as it is");
+});
+
+test("only the tags in KUMA_KEEP_TAGS keep a monitor from being taken over", async () => {
+  const tagged = handMade({ tags: [{ name: "production" }, { name: "manual" }] });
+  const { run, state } = setup({ ...KUMA, KUMA_KEEP_TAGS: "" }, { monitors: [tagged] });
+  await run([stellar()]);
+  await run([stellar({ domains: [dom()] })]);
+  assert.equal(state.domains.d1.adopted, true);
+  assert.equal(state.domains.d1.monitorId, 19);
 });

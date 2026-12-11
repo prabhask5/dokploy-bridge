@@ -84,6 +84,10 @@ export function loadConfig(env = process.env) {
       maxDeletes: num(env.KUMA_MAX_DELETES_PER_TICK, 3),
       pauseStopped: bool(env.KUMA_PAUSE_STOPPED, true),
       adopt: bool(env.KUMA_ADOPT, true),
+      // Tags that keep a monitor from being taken over. Empty: none.
+      keepTags: list(env.KUMA_KEEP_TAGS === undefined ? "manual" : env.KUMA_KEEP_TAGS).map((t) =>
+        t.toLowerCase(),
+      ),
     },
     // Names shown on GitHub
     checkNameProduction: str(env.CHECK_NAME_PRODUCTION, "Dokploy"),

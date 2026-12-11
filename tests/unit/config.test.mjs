@@ -128,6 +128,7 @@ test("uptime monitors are off by default and default to the documented monitor s
   assert.deepEqual(on.cfg.kuma.notifications, ["Email", "Pager"]);
   assert.equal(on.cfg.kuma.interval, 60);
   assert.equal(on.cfg.kuma.adopt, true, "KUMA_ADOPT is on by default");
+  assert.deepEqual(on.cfg.kuma.keepTags, ["manual"]);
   assert.equal(on.cfg.kuma.retries, 2);
   assert.equal(on.cfg.kuma.maxDeletes, 3);
 });

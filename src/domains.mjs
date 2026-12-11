@@ -16,7 +16,7 @@ import {
   repoOf,
 } from "./util.mjs";
 
-// The tag on every monitor the bridge looks after (moi's is grey; this one is blue).
+// The tag on every monitor the bridge looks after.
 export const TAG = { name: "dokploy-bridge", color: "#2563EB" };
 
 const tagNames = (m) =>
@@ -27,10 +27,16 @@ const tagNames = (m) =>
   );
 const hasOurTag = (m) => tagNames(m).includes(TAG.name);
 
-// Whose a monitor is, when it isn't up for taking over: moi's, or one the owner marked "manual".
-export function claimedBy(m) {
-  if (tagNames(m).includes("moi") || /managed by moi/i.test(m.description || "")) return "moi";
-  if (tagNames(m).includes("manual")) return "manual";
+// Why a monitor isn't up for taking over, or undefined if it is: it carries a tag in
+// KUMA_KEEP_TAGS, or its description says another tool manages or made it ("Managed by x",
+// "Created by x"). No particular tool is assumed.
+export function claimedBy(m, keepTags) {
+  const kept = tagNames(m).find((t) => keepTags.includes(t));
+  if (kept) return `tagged ${kept}`;
+  const by = /^\s*(managed|created|made|maintained|owned)\s+by\s+([^\s(;,.]+)/i.exec(
+    m.description || "",
+  );
+  if (by && by[2].toLowerCase() !== TAG.name) return `${by[1].toLowerCase()} by ${by[2]}`;
   return undefined;
 }
 
@@ -328,14 +334,15 @@ async function createMonitor(ctx, kuma, a, d, rec, tag) {
   const markers = monitorMarkers(a.description);
   if (markers.off) return;
   const found = kuma.monitors().filter((m) => checksHost(m, d.host));
-  const free = found.find((m) => !claimedBy(m));
+  const free = found.find((m) => !claimedBy(m, cfg.kuma.keepTags));
   if (free && cfg.kuma.adopt) return takeOver(ctx, kuma, a, d, rec, free, tag);
   if (found.length) {
     // Another tool's monitor, or KUMA_ADOPT=false: used as it is, never edited or deleted.
     const mine = free || found[0];
     Object.assign(rec, { monitor: "done", monitorId: mine.id, created: false });
     if (cfg.kuma.adopt) rec.adoptChecked = true;
-    const whose = claimedBy(mine) ? `, marked as ${claimedBy(mine)}'s` : "";
+    const why = claimedBy(mine, cfg.kuma.keepTags);
+    const whose = why ? ` (${why})` : "";
     log.info(
       `[${a.name}] ${d.host} already has monitor "${mine.name}" (#${mine.id})${whose}; leaving it as it is`,
     );
@@ -358,15 +365,17 @@ async function createMonitor(ctx, kuma, a, d, rec, tag) {
 // A domain's monitor recorded as someone else's (by an earlier version, or for a domain from
 // before the bridge): taken over if it's free, once.
 async function adoptExisting(ctx, kuma, a, d, rec, tag) {
+  const keep = ctx.cfg.kuma.keepTags;
   const all = kuma.monitors().filter((m) => checksHost(m, d.host));
   const m =
-    all.find((x) => x.id === rec.monitorId && !claimedBy(x)) || all.find((x) => !claimedBy(x));
+    all.find((x) => x.id === rec.monitorId && !claimedBy(x, keep)) ||
+    all.find((x) => !claimedBy(x, keep));
   if (m) await takeOver(ctx, kuma, a, d, rec, m, tag);
   else {
     const other = all.find((x) => x.id === rec.monitorId) || all[0];
     if (other)
       ctx.log.info(
-        `[${a.name}] ${d.host}: monitor "${other.name}" (#${other.id}) is ${claimedBy(other)}'s; leaving it as it is`,
+        `[${a.name}] ${d.host}: monitor "${other.name}" (#${other.id}) is someone else's (${claimedBy(other, keep)}); leaving it as it is`,
       );
     rec.adoptChecked = true;
   }

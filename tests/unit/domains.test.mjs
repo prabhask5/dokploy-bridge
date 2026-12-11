@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
-import { syncDomains, monitorFor } from "../../src/domains.mjs";
+import { syncDomains, monitorFor, TAG } from "../../src/domains.mjs";
 import { tick } from "../../src/index.mjs";
 import { ctxWith, testConfig, memoryStore, fakeGitHub, app } from "../support/helpers.mjs";
 
@@ -31,10 +31,12 @@ function fakeKuma({ monitors = [] } = {}) {
       { id: 1, name: "Email", isDefault: true },
       { id: 2, name: "Pager", isDefault: false },
     ],
+    tags: [{ id: 1, name: "moi", color: "#4B5563" }],
     calls: [],
     connects: 0,
   };
   let next = 50;
+  const find = (id) => db.monitors.find((m) => m.id === id);
   const kuma = {
     async connect() {
       db.connects++;
@@ -53,6 +55,23 @@ function fakeKuma({ monitors = [] } = {}) {
         const m = db.monitors.find((x) => x.id === args[0]);
         m.active = event === "resumeMonitor";
         return { ok: true };
+      }
+      if (event === "getTags") return { ok: true, tags: db.tags };
+      if (event === "addTag") {
+        const tag = { id: db.tags.length + 1, ...args[0] };
+        db.tags.push(tag);
+        return { ok: true, tag };
+      }
+      if (event === "addMonitorTag") {
+        const [tagId, id, value] = args;
+        const { name, color } = db.tags.find((t) => t.id === tagId);
+        find(id).tags = [...(find(id).tags || []), { tag_id: tagId, name, color, value }];
+        return { ok: true };
+      }
+      if (event === "getMonitor") return { ok: true, monitor: structuredClone(find(args[0])) };
+      if (event === "editMonitor") {
+        Object.assign(find(args[0].id), args[0]);
+        return { ok: true, monitorID: args[0].id };
       }
       if (event === "deleteMonitor") {
         db.monitors = db.monitors.filter((m) => m.id !== args[0]);
@@ -193,6 +212,10 @@ test("a monitor waits for the first successful deploy", async () => {
 
   assert.equal(state.domains.d1.created, true);
   assert.ok(!db.calls.some((c) => /StatusPage/.test(c[0])), "status pages are left to you");
+  const tag = db.tags.find((t) => t.name === "dokploy-bridge");
+  assert.equal(tag.color, TAG.color, "the tag is made once, with its own colour");
+  assert.deepEqual(db.calls.at(-1), ["addMonitorTag", tag.id, state.domains.d1.monitorId, ""]);
+  assert.equal(state.domains.d1.tagged, true);
 
   await run([stellar({ domains: [dom()] })]);
   assert.equal(db.calls.filter((c) => c[0] === "add").length, 1, "created once");
@@ -235,9 +258,12 @@ test("monitor: off, preview domains and a missing KUMA_URL create nothing", asyn
   assert.equal(noKuma.state.domains.d1.monitor, "n/a");
 });
 
-test("a monitor you made for the host is used and never deleted", async () => {
+test("with KUMA_ADOPT=false a monitor you made for the host is used and never deleted", async () => {
   const mine = { id: 2, name: "Stellar Planner", url: "https://planner.example.com/api/health" };
-  const { run, db, state } = setup(undefined, { monitors: [mine] });
+  const { run, db, state } = setup(
+    { ...KUMA, ...DOMAINS, KUMA_ADOPT: "false" },
+    { monitors: [mine] },
+  );
   await run([stellar()]);
   await run([stellar({ domains: [dom()] })]);
   assert.equal(db.calls.filter((c) => c[0] === "add").length, 0);
@@ -386,7 +412,12 @@ test("a monitor the bridge made is paused while its app is stopped", async () =>
 });
 
 test("a stopped app's own monitor is left alone, and none is created until it runs", async () => {
-  const mine = { id: 7, name: "Mine", url: "https://planner.example.com/" };
+  const mine = {
+    id: 7,
+    name: "Mine",
+    url: "https://planner.example.com/",
+    tags: [{ name: "manual" }],
+  };
   const { run, db, state } = setup({ ...KUMA }, { monitors: [mine] });
   await run([stellar()]);
   await run([stellar({ domains: [dom()] })]);
@@ -412,4 +443,198 @@ test("with KUMA_PAUSE_STOPPED=false a stopped app's monitor is not touched", asy
     stellar({ applicationStatus: "idle", deployments: [{ status: "done" }], domains: [dom()] }),
   ]);
   assert.equal(db.calls.length, calls);
+});
+
+// A monitor made by hand in Kuma, before the bridge looked after the domain.
+const handMade = (over = {}) => ({
+  id: 19,
+  name: "Stellar Planner",
+  type: "http",
+  url: "https://planner.example.com/api/health",
+  interval: 300,
+  maxretries: 0,
+  retryInterval: 60,
+  description: "",
+  active: true,
+  ...over,
+});
+const edits = (db) => db.calls.filter((c) => c[0] === "editMonitor" || c[0] === "addMonitorTag");
+const stopped = (over = {}) =>
+  stellar({ applicationStatus: "idle", deployments: [{ status: "done" }], ...over });
+
+test("a hand-made monitor for a new domain is taken over with its id and history", async () => {
+  const { run, db, state, ctx } = setup({ ...KUMA }, { monitors: [handMade()] });
+  await run([stellar()]);
+  await run([stellar({ domains: [dom()] })]);
+  assert.equal(db.calls.filter((c) => c[0] === "add").length, 0, "not made again");
+  const m = db.monitors.find((x) => x.id === 19);
+  assert.equal(m.interval, 60);
+  assert.equal(m.maxretries, 2);
+  assert.equal(m.retryInterval, 20);
+  assert.equal(m.url, "https://planner.example.com/api/health");
+  assert.match(m.description, /^Created by dokploy-bridge for stellar/);
+  assert.equal(m.name, "Stellar Planner", "its name stays");
+  assert.deepEqual(
+    m.tags.map((t) => t.name),
+    ["dokploy-bridge"],
+  );
+  assert.ok(
+    edits(db).every((c) => (c[0] === "editMonitor" ? c[1].id === 19 : c[2] === 19)),
+    "nothing else is changed",
+  );
+  assert.equal(state.domains.d1.monitorId, 19);
+  assert.equal(state.domains.d1.created, true);
+  assert.equal(state.domains.d1.adopted, true);
+  assert.match(
+    ctx.log.lines.join("\n"),
+    /\[stellar\] planner\.example\.com: took over the monitor "Stellar Planner" \(#19\) made by hand: tag dokploy-bridge added, path \/api\/health kept, interval 300s → 60s, retries 0 → 2, retry interval 60s → 20s, description set, history kept/,
+  );
+
+  // From then on it is the bridge's: paused while the app is stopped, deleted with the domain.
+  const calls = db.calls.length;
+  await run([stellar({ domains: [dom()] })]);
+  assert.equal(db.calls.length, calls, "taken over once");
+  await run([stopped({ domains: [dom()] })]);
+  assert.deepEqual(db.calls.at(-1), ["pauseMonitor", 19]);
+  await run([stellar({ domains: [] })]);
+  assert.deepEqual(db.calls.at(-1), ["deleteMonitor", 19]);
+});
+
+test("the health path the bridge would use replaces the monitor's own", async () => {
+  const mine = handMade({ url: "http://planner.example.com/" });
+  const { run, db, ctx } = setup({ ...KUMA }, { monitors: [mine] });
+  await run([stellar()]);
+  await run([stellar({ domains: [dom()] })]);
+  assert.equal(db.monitors.find((x) => x.id === 19).url, "https://planner.example.com/api/health");
+  assert.match(
+    ctx.log.lines.join("\n"),
+    /URL http:\/\/planner\.example\.com\/ → https:\/\/planner\.example\.com\/api\/health/,
+  );
+});
+
+test("monitors of earlier domains, and ones it left alone, are taken over at the next sync", async () => {
+  const { run, db, state } = setup({ ...KUMA }, { monitors: [handMade()] });
+  await run([stellar({ domains: [dom()] })]);
+  assert.equal(state.domains.d1.origin, "existing");
+  assert.deepEqual(db.calls, [], "the first run changes nothing");
+  await run([stellar({ domains: [dom()] })]);
+  assert.equal(state.domains.d1.created, true);
+  assert.equal(state.domains.d1.monitorId, 19);
+  assert.equal(db.monitors.find((x) => x.id === 19).interval, 60);
+  const calls = db.calls.length;
+  await run([stellar({ domains: [dom()] })]);
+  assert.equal(db.calls.length, calls, "once");
+
+  // A record from an earlier version: found and left alone, created: false.
+  const old = setup({ ...KUMA }, { monitors: [handMade()] });
+  old.state.domainsBaselined = true;
+  old.state.domains = {
+    d1: {
+      appId: "st",
+      host: "planner.example.com",
+      origin: "new",
+      filled: true,
+      monitor: "done",
+      monitorId: 19,
+      created: false,
+    },
+  };
+  await old.run([stellar({ domains: [dom()] })]);
+  assert.equal(old.state.domains.d1.created, true);
+  assert.equal(edits(old.db).length, 2);
+});
+
+test("a monitor tagged moi or manual, or described as moi's, is never taken over", async () => {
+  for (const mine of [
+    handMade({ tags: [{ name: "moi" }] }),
+    handMade({ tags: [{ name: "manual" }] }),
+    handMade({ description: "Managed by moi (web:planner)" }),
+  ]) {
+    const { run, db, state } = setup({ ...KUMA }, { monitors: [mine] });
+    await run([stellar()]);
+    await run([stellar({ domains: [dom()] })]);
+    assert.deepEqual(edits(db), [], mine.description || mine.tags[0].name);
+    assert.equal(db.calls.filter((c) => c[0] === "add").length, 0, "and no second monitor");
+    assert.equal(state.domains.d1.created, false);
+    await run([stopped({ domains: [dom()] })]);
+    await run([stellar({ domains: [] })]);
+    assert.ok(!db.calls.some((c) => /pauseMonitor|deleteMonitor/.test(c[0])));
+  }
+  // Nor is a monitor of another kind, or of a host that isn't a Dokploy domain.
+  const ping = handMade({ type: "ping", url: "https://planner.example.com/" });
+  const other = handMade({ id: 20, url: "https://elsewhere.example.org/" });
+  const { run, db } = setup({ ...KUMA }, { monitors: [ping, other] });
+  await run([stellar()]);
+  await run([stellar({ domains: [dom()] })]);
+  assert.deepEqual(
+    edits(db).map((c) => [c[0], c[2]]),
+    [["addMonitorTag", 50]],
+    "only the monitor it made is tagged",
+  );
+});
+
+test("a monitor the bridge made before the tag gets it on the next sync", async () => {
+  const ours = handMade({
+    id: 5,
+    description:
+      "Created by dokploy-bridge for stellar; deleted when planner.example.com is removed from it.",
+  });
+  const { run, db, state, ctx } = setup({ ...KUMA }, { monitors: [ours] });
+  state.domainsBaselined = true;
+  state.domains = {
+    d1: {
+      appId: "st",
+      host: "planner.example.com",
+      origin: "new",
+      filled: true,
+      monitor: "done",
+      monitorId: 5,
+      created: true,
+    },
+  };
+  await run([stellar({ domains: [dom()] })]);
+  const tag = db.tags.find((t) => t.name === "dokploy-bridge");
+  assert.deepEqual(
+    db.calls.filter((c) => c[0] !== "getTags"),
+    [
+      ["addTag", { name: "dokploy-bridge", color: TAG.color }],
+      ["addMonitorTag", tag.id, 5, ""],
+    ],
+  );
+  assert.equal(state.domains.d1.tagged, true);
+  assert.match(
+    ctx.log.lines.join("\n"),
+    /tag dokploy-bridge added to the monitor "Stellar Planner" \(#5\) the bridge made/,
+  );
+  const calls = db.calls.length;
+  await run([stellar({ domains: [dom()] })]);
+  assert.equal(db.calls.length, calls, "tagged once");
+});
+
+test("with KUMA_ADOPT=false the bridge only tags its own", async () => {
+  const ours = handMade({ id: 5, url: "https://p2.example.com/" });
+  const { run, db, state } = setup(
+    { ...KUMA, KUMA_ADOPT: "false" },
+    { monitors: [ours, handMade()] },
+  );
+  state.domainsBaselined = true;
+  state.domains = {
+    d2: {
+      appId: "st",
+      host: "p2.example.com",
+      origin: "new",
+      filled: true,
+      monitor: "done",
+      monitorId: 5,
+      created: true,
+    },
+  };
+  await run([stellar({ domains: [dom(), dom({ domainId: "d2", host: "p2.example.com" })] })]);
+  assert.deepEqual(
+    edits(db).map((c) => [c[0], c[2]]),
+    [["addMonitorTag", 5]],
+  );
+  assert.equal(state.domains.d1.created, false);
+  assert.equal(state.domains.d1.monitorId, 19);
+  assert.equal(db.monitors.find((x) => x.id === 19).interval, 300, "left as it is");
 });

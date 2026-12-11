@@ -83,6 +83,7 @@ export function loadConfig(env = process.env) {
       notifications: list(env.KUMA_MONITOR_NOTIFICATIONS),
       maxDeletes: num(env.KUMA_MAX_DELETES_PER_TICK, 3),
       pauseStopped: bool(env.KUMA_PAUSE_STOPPED, true),
+      adopt: bool(env.KUMA_ADOPT, true),
     },
     // Names shown on GitHub
     checkNameProduction: str(env.CHECK_NAME_PRODUCTION, "Dokploy"),

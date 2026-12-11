@@ -88,9 +88,15 @@ test("DRY_RUN logs writes instead of sending them; reads still go through", asyn
   await kuma.call("deleteMonitor", 3);
   await kuma.call("pauseMonitor", 3);
   await kuma.call("resumeMonitor", 3);
+  const tag = await kuma.call("addTag", { name: "dokploy-bridge", color: "#2563EB" });
+  assert.ok(tag.tag.id < 0);
+  await kuma.call("addMonitorTag", tag.tag.id, 7, "");
+  await kuma.call("editMonitor", { id: 7, name: "Site" });
+  await kuma.call("getTags");
   assert.deepEqual(
     seen.events.map((e) => e[0]),
-    ["login"],
+    ["login", "getTags"],
   );
   assert.match(log.lines.join("\n"), /\[dry-run\] Kuma add Planner/);
+  assert.match(log.lines.join("\n"), /\[dry-run\] Kuma editMonitor #7 Site/);
 });

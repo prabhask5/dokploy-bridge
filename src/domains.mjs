@@ -3,7 +3,10 @@
 //  - an Uptime Kuma monitor is created once the app has deployed
 //  - that monitor is paused while the app is stopped and resumed when it runs again (KUMA_PAUSE_STOPPED)
 //  - that monitor is deleted when the domain or its app is removed
-// Domains that already existed are recorded and left alone, and so are monitors made by hand.
+//  - every monitor it looks after carries the dokploy-bridge tag
+// Domains that already existed are recorded and their settings left alone. A monitor made by hand
+// for any Dokploy domain is taken over in place, history and all (KUMA_ADOPT), unless another tool
+// or the owner marked it as theirs.
 import {
   dockerfilePath,
   exposedPort,
@@ -12,6 +15,29 @@ import {
   monitorMarkers,
   repoOf,
 } from "./util.mjs";
+
+// The tag on every monitor the bridge looks after (moi's is grey; this one is blue).
+export const TAG = { name: "dokploy-bridge", color: "#2563EB" };
+
+const tagNames = (m) =>
+  (m.tags || []).map((t) =>
+    String(t.name || "")
+      .trim()
+      .toLowerCase(),
+  );
+const hasOurTag = (m) => tagNames(m).includes(TAG.name);
+
+// Whose a monitor is, when it isn't up for taking over: moi's, or one the owner marked "manual".
+export function claimedBy(m) {
+  if (tagNames(m).includes("moi") || /managed by moi/i.test(m.description || "")) return "moi";
+  if (tagNames(m).includes("manual")) return "manual";
+  return undefined;
+}
+
+// Monitors whose URL is what they check; any other type never matches a domain.
+const URL_TYPES = new Set(["http", "keyword", "json-query"]);
+const checksHost = (m, host) =>
+  URL_TYPES.has(m.type || "http") && hostOf(m.url) === host.toLowerCase();
 
 const appDomains = (a) =>
   (a.domains || []).filter(
@@ -66,16 +92,29 @@ export async function syncDomains(ctx, apps, listed) {
         log.info(`[${a.name}] new domain ${d.host}`);
         store.save();
       }
-      if (rec.origin !== "new") continue;
-      try {
-        if (!rec.filled) await fillDomain(ctx, a, d, rec);
-      } catch (e) {
-        rec.fillTries = (rec.fillTries || 0) + 1;
-        if (rec.fillTries >= 5) {
-          rec.filled = true;
-          log.info(`[${a.name}] ${d.host}: giving up on NEW_DOMAIN_* settings: ${e.message}`);
-        } else log.info(`[${a.name}] ${d.host}: ${e.message}`);
-        store.save();
+      const adopting = cfg.kuma.url && cfg.kuma.adopt && !rec.adoptChecked && !rec.created;
+      if (rec.origin !== "new") {
+        // A domain from before the bridge: its settings are left alone, but a monitor made by
+        // hand for it is taken over, once, and then looked after like the bridge's own.
+        if (!rec.created) {
+          if (adopting && !monitorMarkers(a.description).off)
+            kumaWork.push({ kind: "adopt", rec, a, d });
+          continue;
+        }
+      } else {
+        try {
+          if (!rec.filled) await fillDomain(ctx, a, d, rec);
+        } catch (e) {
+          rec.fillTries = (rec.fillTries || 0) + 1;
+          if (rec.fillTries >= 5) {
+            rec.filled = true;
+            log.info(`[${a.name}] ${d.host}: giving up on NEW_DOMAIN_* settings: ${e.message}`);
+          } else log.info(`[${a.name}] ${d.host}: ${e.message}`);
+          store.save();
+        }
+        // A monitor an earlier version found and left alone is looked at again, once.
+        if (adopting && rec.monitor === "done" && rec.monitorId)
+          kumaWork.push({ kind: "adopt", rec, a, d });
       }
       if (rec.host !== d.host) {
         // Renamed in Dokploy: replace our monitor for the old name.
@@ -93,6 +132,9 @@ export async function syncDomains(ctx, apps, listed) {
       // The monitor waits for the settings above, so it gets the final scheme and port.
       if (cfg.kuma.url && rec.monitor === "pending" && rec.filled && hasDeployed(a) && !stopped)
         kumaWork.push({ kind: "create", rec, a, d });
+      // Monitors the bridge made before it tagged them get the tag, once.
+      if (cfg.kuma.url && rec.created && rec.monitorId && !rec.tagged)
+        kumaWork.push({ kind: "tag", rec, a });
       // Only monitors the bridge made are paused, and only ones it paused are resumed.
       if (cfg.kuma.url && cfg.kuma.pauseStopped && rec.created && rec.monitorId) {
         if (stopped && !rec.paused) kumaWork.push({ kind: "pause", rec, a });
@@ -125,12 +167,16 @@ export async function syncDomains(ctx, apps, listed) {
   if (!kumaWork.length) return;
   const { kuma } = ctx;
   if (!kuma) return;
+  let tagId;
+  const tag = async () => (tagId ??= await bridgeTag(ctx, kuma));
   try {
     await kuma.connect();
     for (const w of kumaWork) {
       const label = w.a ? `[${w.a.name}] ` : "";
       try {
-        if (w.kind === "create") await createMonitor(ctx, kuma, w.a, w.d, w.rec);
+        if (w.kind === "create") await createMonitor(ctx, kuma, w.a, w.d, w.rec, tag);
+        else if (w.kind === "adopt") await adoptExisting(ctx, kuma, w.a, w.d, w.rec, tag);
+        else if (w.kind === "tag") await tagOwn(ctx, kuma, w.a, w.rec, tag);
         else if (w.kind === "pause") {
           await kuma.call("pauseMonitor", w.rec.monitorId);
           w.rec.paused = true;
@@ -267,15 +313,32 @@ export function monitorFor(cfg, a, d, notifications) {
   };
 }
 
-async function createMonitor(ctx, kuma, a, d, rec) {
+// The id of the dokploy-bridge tag, made in Kuma the first time it's needed.
+async function bridgeTag(ctx, kuma) {
+  const { tags = [] } = await kuma.call("getTags");
+  const have = tags.find((t) => String(t.name).trim().toLowerCase() === TAG.name);
+  if (have) return have.id;
+  const res = await kuma.call("addTag", { ...TAG });
+  ctx.log.info(`uptime monitors: tag ${TAG.name} made in Uptime Kuma`);
+  return res.tag.id;
+}
+
+async function createMonitor(ctx, kuma, a, d, rec, tag) {
   const { cfg, log } = ctx;
   const markers = monitorMarkers(a.description);
   if (markers.off) return;
-  // A monitor you made yourself for this host is used as it is, and never deleted.
-  const mine = kuma.monitors().find((m) => hostOf(m.url) === d.host.toLowerCase());
-  if (mine) {
+  const found = kuma.monitors().filter((m) => checksHost(m, d.host));
+  const free = found.find((m) => !claimedBy(m));
+  if (free && cfg.kuma.adopt) return takeOver(ctx, kuma, a, d, rec, free, tag);
+  if (found.length) {
+    // Another tool's monitor, or KUMA_ADOPT=false: used as it is, never edited or deleted.
+    const mine = free || found[0];
     Object.assign(rec, { monitor: "done", monitorId: mine.id, created: false });
-    log.info(`[${a.name}] ${d.host} already has monitor "${mine.name}"; leaving it as it is`);
+    if (cfg.kuma.adopt) rec.adoptChecked = true;
+    const whose = claimedBy(mine) ? `, marked as ${claimedBy(mine)}'s` : "";
+    log.info(
+      `[${a.name}] ${d.host} already has monitor "${mine.name}" (#${mine.id})${whose}; leaving it as it is`,
+    );
     return;
   }
   const monitor = monitorFor(cfg, a, d, kuma.notifications());
@@ -288,4 +351,100 @@ async function createMonitor(ctx, kuma, a, d, rec) {
   });
   ctx.store.save();
   log.info(`[${a.name}] monitor "${monitor.name}" created for ${monitor.url}`);
+  await kuma.call("addMonitorTag", await tag(), res.monitorID, "");
+  rec.tagged = true;
+}
+
+// A domain's monitor recorded as someone else's (by an earlier version, or for a domain from
+// before the bridge): taken over if it's free, once.
+async function adoptExisting(ctx, kuma, a, d, rec, tag) {
+  const all = kuma.monitors().filter((m) => checksHost(m, d.host));
+  const m =
+    all.find((x) => x.id === rec.monitorId && !claimedBy(x)) || all.find((x) => !claimedBy(x));
+  if (m) await takeOver(ctx, kuma, a, d, rec, m, tag);
+  else {
+    const other = all.find((x) => x.id === rec.monitorId) || all[0];
+    if (other)
+      ctx.log.info(
+        `[${a.name}] ${d.host}: monitor "${other.name}" (#${other.id}) is ${claimedBy(other)}'s; leaving it as it is`,
+      );
+    rec.adoptChecked = true;
+  }
+}
+
+const pathOf = (url) => {
+  try {
+    const u = new URL(url);
+    return `${u.pathname}${u.search}`;
+  } catch {
+    return "";
+  }
+};
+
+// Take a monitor over in place, so it keeps its history and its place on status pages: the
+// bridge's description, interval and retries, the health path from the app's description if it
+// names one, and the tag. From then on it is paused and deleted like one the bridge made.
+async function takeOver(ctx, kuma, a, d, rec, m, tag) {
+  const { cfg, log, store } = ctx;
+  const want = monitorFor(cfg, a, d, []);
+  const health = monitorMarkers(a.description).health;
+  const cur = (await kuma.call("getMonitor", m.id))?.monitor || m;
+  const next = {
+    ...cur,
+    description: want.description,
+    interval: want.interval,
+    retryInterval: want.retryInterval,
+    maxretries: want.maxretries,
+    // Without health: in the app's description the bridge has no path of its own to prefer.
+    url: health ? want.url : cur.url,
+  };
+  const changes = [];
+  if (!hasOurTag(m)) changes.push(`tag ${TAG.name} added`);
+  if (next.url === cur.url) changes.push(`path ${pathOf(cur.url) || "/"} kept`);
+  else if (new URL(next.url).origin === new URL(cur.url).origin)
+    changes.push(`path ${pathOf(cur.url)} → ${pathOf(next.url)}`);
+  else changes.push(`URL ${cur.url} → ${next.url}`);
+  for (const [key, what, unit] of [
+    ["interval", "interval", "s"],
+    ["maxretries", "retries", ""],
+    ["retryInterval", "retry interval", "s"],
+  ])
+    if (cur[key] !== next[key]) changes.push(`${what} ${cur[key]}${unit} → ${next[key]}${unit}`);
+  if (cur.description !== next.description) changes.push("description set");
+  const edited = ["description", "interval", "retryInterval", "maxretries", "url"].some(
+    (k) => cur[k] !== next[k],
+  );
+  if (edited) await kuma.call("editMonitor", next);
+  if (!hasOurTag(m)) await kuma.call("addMonitorTag", await tag(), m.id, "");
+  Object.assign(rec, {
+    monitor: "done",
+    monitorId: m.id,
+    created: true,
+    adopted: true,
+    adoptChecked: true,
+    tagged: true,
+    filled: rec.filled ?? true,
+    name: m.name,
+  });
+  store.save();
+  const made = /^Created by dokploy-bridge/.test(cur.description || "")
+    ? "made by an earlier dokploy-bridge"
+    : "made by hand";
+  log.info(
+    `[${a.name}] ${d.host}: took over the monitor "${m.name}" (#${m.id}) ${made}: ${changes.join(", ")}, history kept`,
+  );
+}
+
+// A monitor the bridge made before it tagged its monitors.
+async function tagOwn(ctx, kuma, a, rec, tag) {
+  const m = kuma.monitors().find((x) => x.id === rec.monitorId);
+  if (!m)
+    ctx.log.info(`[${a.name}] ${rec.host}: monitor #${rec.monitorId} is no longer in Uptime Kuma`);
+  else if (!hasOurTag(m)) {
+    await kuma.call("addMonitorTag", await tag(), m.id, "");
+    ctx.log.info(
+      `[${a.name}] ${rec.host}: tag ${TAG.name} added to the monitor "${m.name}" (#${m.id}) the bridge made`,
+    );
+  }
+  rec.tagged = true;
 }

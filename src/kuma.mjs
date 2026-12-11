@@ -1,12 +1,28 @@
 // A minimal Uptime Kuma client. Kuma (1.x) has no REST API for monitors or status pages; its own
 // UI does everything over Socket.IO, so this speaks just enough of that protocol (Engine.IO v4
-// frames over a WebSocket) to log in and add and delete monitors.
+// frames over a WebSocket) to log in, add, change, tag, pause and delete monitors.
 //
 // Frames: "0{…}" open, "40" connect, "2"/"3" ping/pong, "42[event, …]" event,
 // "42<id>[event, …]" event expecting an ack, "43<id>[result]" the ack.
-// Reads go through even in DRY_RUN; add and deleteMonitor are only logged.
+// Reads (getTags, getMonitor) go through even in DRY_RUN; writes are only logged.
 
-const WRITES = new Set(["add", "deleteMonitor", "pauseMonitor", "resumeMonitor"]);
+const WRITES = new Set([
+  "add",
+  "editMonitor",
+  "deleteMonitor",
+  "pauseMonitor",
+  "resumeMonitor",
+  "addTag",
+  "addMonitorTag",
+]);
+
+// What a dry run's log line names: the monitor or tag, by name or id.
+const subject = (event, args) => {
+  if (event === "add" || event === "addTag") return args[0]?.name;
+  if (event === "editMonitor") return `#${args[0]?.id} ${args[0]?.name}`;
+  if (event === "addMonitorTag") return `tag #${args[0]} on monitor #${args[1]}`;
+  return args[0] ?? "";
+};
 
 export function createKuma({ cfg, log, WebSocketImpl = globalThis.WebSocket }) {
   const base = cfg.kuma.url;
@@ -52,8 +68,11 @@ export function createKuma({ cfg, log, WebSocketImpl = globalThis.WebSocket }) {
 
   function emit(event, ...args) {
     if (cfg.dryRun && WRITES.has(event)) {
-      log.info(`[dry-run] Kuma ${event} ${event === "add" ? args[0].name : (args[0] ?? "")}`);
-      return Promise.resolve(event === "add" ? { ok: true, monitorID: --fakeId } : { ok: true });
+      log.info(`[dry-run] Kuma ${event} ${subject(event, args)}`);
+      if (event === "add") return Promise.resolve({ ok: true, monitorID: --fakeId });
+      if (event === "addTag")
+        return Promise.resolve({ ok: true, tag: { id: --fakeId, ...args[0] } });
+      return Promise.resolve({ ok: true });
     }
     if (!ws) return Promise.resolve({ ok: false, msg: "not connected" });
     const id = ++nextId;

@@ -111,7 +111,7 @@ keyword: ok                 makes it a keyword monitor that needs this text in t
 
 - Domains that existed when the feature was turned on keep their settings, and get no new monitor.
 - Every monitor the bridge looks after carries the `dokploy-bridge` tag, so you can tell it from other tools' and your own.
-- If a monitor you made by hand already checks a Dokploy domain, the bridge takes it over in place, keeping its history and its place on status pages. It gets the tag and the bridge's description, interval and retries, and the `health:` path if the app names one. From then on it is paused and deleted like the bridge's own. Each change is logged in one line.
+- If a monitor you made by hand already checks a Dokploy domain, the bridge takes it over in place, keeping its history and its place on status pages. It gets the tag and the bridge's description, interval and retries, and the `health:` path if the app names one. From then on it is paused and deleted like the bridge's own. One you had paused (say, while the app was scaled down) is resumed once the app runs. Each change is logged in one line.
 - A monitor another tool or you marked as yours is never touched: one with a tag in `KUMA_KEEP_TAGS` (default `manual`), or whose description says another tool manages or made it ("Managed by …", "Created by …"). Tag a monitor `manual` to keep it yours, list your other tools' tags in `KUMA_KEEP_TAGS`, or set `KUMA_ADOPT=false` to keep them all yours.
 - Monitors aren't added to any status page; that's left to you.
 

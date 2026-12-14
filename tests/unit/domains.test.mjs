@@ -500,6 +500,71 @@ test("a hand-made monitor for a new domain is taken over with its id and history
   assert.deepEqual(db.calls.at(-1), ["deleteMonitor", 19]);
 });
 
+test("a monitor found paused when taken over is resumed when the app runs", async () => {
+  const { run, db, state, ctx } = setup({ ...KUMA }, { monitors: [handMade({ active: false })] });
+  await run([stellar()]);
+  await run([stellar({ domains: [dom()] })]);
+  assert.equal(state.domains.d1.paused, true);
+  assert.match(
+    ctx.log.lines.join("\n"),
+    /took over the monitor "Stellar Planner" \(#19\) made by hand: .*found paused \(resumed when the app runs\), history kept/,
+  );
+  await run([stellar({ domains: [dom()] })]);
+  assert.deepEqual(db.calls.at(-1), ["resumeMonitor", 19]);
+  assert.equal(db.monitors.find((x) => x.id === 19).active, true);
+  assert.equal(state.domains.d1.paused, false);
+});
+
+test("a monitor found paused for a stopped app stays paused until the app runs", async () => {
+  const { run, db, state } = setup({ ...KUMA }, { monitors: [handMade({ active: false })] });
+  await run([stellar()]);
+  await run([stellar({ domains: [dom()] })]);
+  const calls = db.calls.length;
+  await run([stopped({ domains: [dom()] })]);
+  assert.equal(db.calls.length, calls, "not paused again");
+  assert.equal(state.domains.d1.paused, true);
+  await run([stellar({ domains: [dom()] })]);
+  assert.deepEqual(db.calls.at(-1), ["resumeMonitor", 19]);
+});
+
+test("with KUMA_PAUSE_STOPPED=false a monitor found paused stays paused", async () => {
+  const env = { ...KUMA, KUMA_PAUSE_STOPPED: "false" };
+  const { run, db, ctx } = setup(env, { monitors: [handMade({ active: false })] });
+  await run([stellar()]);
+  await run([stellar({ domains: [dom()] })]);
+  await run([stellar({ domains: [dom()] })]);
+  assert.equal(db.calls.filter((c) => c[0] === "resumeMonitor").length, 0);
+  assert.match(ctx.log.lines.join("\n"), /found paused \(left paused: KUMA_PAUSE_STOPPED=false\)/);
+});
+
+test("a monitor taken over paused by an earlier version is resumed once the app runs", async () => {
+  const { run, db, state, ctx } = setup({ ...KUMA }, { monitors: [handMade({ active: false })] });
+  await run([stellar()]);
+  await run([stellar({ domains: [dom()] })]);
+  // What 0.5.0 left: taken over, with no note of whether it was paused.
+  delete state.domains.d1.paused;
+  await run([stellar({ domains: [dom()] })]);
+  assert.equal(state.domains.d1.paused, true);
+  assert.match(
+    ctx.log.lines.join("\n"),
+    /\[stellar\] planner\.example\.com: the monitor "Stellar Planner" \(#19\) the bridge took over is found paused \(resumed when the app runs\)/,
+  );
+  await run([stellar({ domains: [dom()] })]);
+  assert.deepEqual(db.calls.at(-1), ["resumeMonitor", 19]);
+});
+
+test("a monitor taken over active by an earlier version is only read", async () => {
+  const { run, db, state } = setup({ ...KUMA }, { monitors: [handMade()] });
+  await run([stellar()]);
+  await run([stellar({ domains: [dom()] })]);
+  delete state.domains.d1.paused;
+  const calls = db.calls.length;
+  await run([stellar({ domains: [dom()] })]);
+  await run([stellar({ domains: [dom()] })]);
+  assert.equal(db.calls.length, calls, "nothing is changed");
+  assert.equal(state.domains.d1.paused, false);
+});
+
 test("the health path the bridge would use replaces the monitor's own", async () => {
   const mine = handMade({ url: "http://planner.example.com/" });
   const { run, db, ctx } = setup({ ...KUMA }, { monitors: [mine] });

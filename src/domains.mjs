@@ -141,8 +141,13 @@ export async function syncDomains(ctx, apps, listed) {
       // Monitors the bridge made before it tagged them get the tag, once.
       if (cfg.kuma.url && rec.created && rec.monitorId && !rec.tagged)
         kumaWork.push({ kind: "tag", rec, a });
-      // Only monitors the bridge made are paused, and only ones it paused are resumed.
-      if (cfg.kuma.url && cfg.kuma.pauseStopped && rec.created && rec.monitorId) {
+      // A monitor taken over by an earlier version: whether it was paused then is read once.
+      const unread = rec.adopted && rec.paused === undefined;
+      if (cfg.kuma.url && rec.created && rec.monitorId && unread)
+        kumaWork.push({ kind: "readPaused", rec, a });
+      // Only monitors the bridge looks after are paused, and only ones it paused, or found
+      // paused when it took them over, are resumed.
+      if (cfg.kuma.url && cfg.kuma.pauseStopped && rec.created && rec.monitorId && !unread) {
         if (stopped && !rec.paused) kumaWork.push({ kind: "pause", rec, a });
         else if (!stopped && rec.paused) kumaWork.push({ kind: "resume", rec, a });
       }
@@ -183,6 +188,7 @@ export async function syncDomains(ctx, apps, listed) {
         if (w.kind === "create") await createMonitor(ctx, kuma, w.a, w.d, w.rec, tag);
         else if (w.kind === "adopt") await adoptExisting(ctx, kuma, w.a, w.d, w.rec, tag);
         else if (w.kind === "tag") await tagOwn(ctx, kuma, w.a, w.rec, tag);
+        else if (w.kind === "readPaused") readPaused(ctx, kuma, w.a, w.rec);
         else if (w.kind === "pause") {
           await kuma.call("pauseMonitor", w.rec.monitorId);
           w.rec.paused = true;
@@ -408,6 +414,7 @@ async function takeOver(ctx, kuma, a, d, rec, m, tag) {
     url: health ? want.url : cur.url,
   };
   const changes = [];
+  const paused = !(cur.active ?? m.active ?? true);
   if (!hasOurTag(m)) changes.push(`tag ${TAG.name} added`);
   if (next.url === cur.url) changes.push(`path ${pathOf(cur.url) || "/"} kept`);
   else if (new URL(next.url).origin === new URL(cur.url).origin)
@@ -420,6 +427,7 @@ async function takeOver(ctx, kuma, a, d, rec, m, tag) {
   ])
     if (cur[key] !== next[key]) changes.push(`${what} ${cur[key]}${unit} → ${next[key]}${unit}`);
   if (cur.description !== next.description) changes.push("description set");
+  if (paused) changes.push(pausedNote(cfg));
   const edited = ["description", "interval", "retryInterval", "maxretries", "url"].some(
     (k) => cur[k] !== next[k],
   );
@@ -431,6 +439,8 @@ async function takeOver(ctx, kuma, a, d, rec, m, tag) {
     created: true,
     adopted: true,
     adoptChecked: true,
+    // Found paused, it is treated as paused by the bridge: resumed when the app runs.
+    paused,
     tagged: true,
     filled: rec.filled ?? true,
     name: m.name,
@@ -442,6 +452,23 @@ async function takeOver(ctx, kuma, a, d, rec, m, tag) {
   log.info(
     `[${a.name}] ${d.host}: took over the monitor "${m.name}" (#${m.id}) ${made}: ${changes.join(", ")}, history kept`,
   );
+}
+
+const pausedNote = (cfg) =>
+  cfg.kuma.pauseStopped
+    ? "found paused (resumed when the app runs)"
+    : "found paused (left paused: KUMA_PAUSE_STOPPED=false)";
+
+// A monitor an earlier version took over without noting whether it was paused. Found paused, it
+// is treated as paused by the bridge, so the next pass resumes it if the app runs.
+function readPaused(ctx, kuma, a, rec) {
+  const m = kuma.monitors().find((x) => x.id === rec.monitorId);
+  if (!m) return;
+  rec.paused = !(m.active ?? true);
+  if (rec.paused)
+    ctx.log.info(
+      `[${a.name}] ${rec.host}: the monitor "${m.name}" (#${m.id}) the bridge took over is ${pausedNote(ctx.cfg)}`,
+    );
 }
 
 // A monitor the bridge made before it tagged its monitors.

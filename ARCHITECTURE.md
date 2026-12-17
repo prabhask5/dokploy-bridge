@@ -338,8 +338,8 @@ Every quirk below is something the code depends on. Re-check it when the program
 
 **Running it.** Two supported ways, both on the Dokploy server:
 
-- `docker-compose.yml`: builds the image, joins the external `dokploy-network` (so `http://dokploy:3000` resolves), keeps `/data` in a named volume, and mounts `/etc/dokploy/logs` read-only for log tails.
-- As a Dokploy application built from the Dockerfile, with a bind mount for `/data`. Its preview deployments must stay off: **two bridges must never run at once**, or every check and deployment is reported twice.
+- `docker-compose.yml` (the recommended way, independent of Dokploy's own lifecycle): builds the image, joins the external `dokploy-network` (so `http://dokploy:3000` resolves), keeps `/data` in a named volume, and mounts `/etc/dokploy/logs` read-only for log tails.
+- As a Dokploy application built from the Dockerfile (managed from Dokploy's dashboard, but updated and restarted by what it watches), with a bind mount for `/data`. Its preview deployments must stay off: **two bridges must never run at once**, or every check and deployment is reported twice.
 
 **Configuration** is environment variables only (`.env.example` lists them all with defaults). **Observing** it is its log (one line per thing it does, `LOG_LEVEL=debug` for more) and the GitHub UI itself.
 

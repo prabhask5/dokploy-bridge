@@ -20,7 +20,7 @@ You need a Dokploy server whose apps deploy from the **GitHub** provider (Git UR
 
 ### Quick start
 
-On the Dokploy server:
+The recommended way: the bridge runs on its own, next to Dokploy rather than inside it. On the Dokploy server:
 
 ```bash
 git clone https://github.com/prabhask5/dokploy-bridge.git && cd dokploy-bridge
@@ -32,11 +32,15 @@ docker compose logs -f     # "dokploy-bridge <version> starting", then "baseline
 
 Then push a commit to any app's repository, and its check appears on GitHub within a few seconds.
 
+Run this way, the bridge doesn't depend on the thing it reports on. Dokploy can be updated, reinstalled or broken without taking the bridge down with it, and the bridge never reports its own deploys. To update the bridge, run `git pull && docker compose up -d --build`.
+
+**While Dokploy is down**, the bridge keeps trying on every pass and logs `tick failed` with the reason. After three minutes without a successful pass its container turns unhealthy, so whatever watches your containers notices. Its state is kept in `/data`, so when Dokploy answers again it carries on from where it stopped. Uptime Kuma's monitors run in Kuma, and keep checking your sites whether the bridge or Dokploy is up or not.
+
 `DOKPLOY_API_KEY` must belong to a Dokploy **owner or admin** (_Settings → Profile → API/CLI_). Only they can read the GitHub App's private key, which the bridge needs to act as that app.
 
-### Running it inside Dokploy
+### Running it inside Dokploy instead
 
-The bridge can also be deployed as a Dokploy app itself:
+The bridge can also be deployed as a Dokploy app itself. It is then managed from Dokploy's dashboard like your other apps, but it is updated, restarted and rolled back by the tool it watches, and its own deploys show up in its own checks:
 
 1. **Create an application** from this repository, with the **Dockerfile** build type.
 2. **Environment:** the variables from [`.env.example`](.env.example).

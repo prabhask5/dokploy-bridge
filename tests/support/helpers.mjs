@@ -39,6 +39,7 @@ export function fakeGitHub({ forbid = [] } = {}) {
       throw new HttpError(
         `GitHub ${method} ${path} -> 403 Resource not accessible by integration`,
         403,
+        { permission: true },
       );
     let m;
     if (method === "POST" && (m = path.match(/^\/repos\/([^/]+\/[^/]+)\/deployments$/))) {

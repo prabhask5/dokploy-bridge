@@ -13,6 +13,7 @@ import { isIgnored } from "./util.mjs";
 import { hasNewAppSettings } from "./newapps.mjs";
 import { hasDomainSettings, syncDomains } from "./domains.mjs";
 import { createKuma } from "./kuma.mjs";
+import { OUTAGE_SETTLE_MS, settleForOutage } from "./reporting.mjs";
 
 export const VERSION = JSON.parse(
   fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"),
@@ -20,17 +21,69 @@ export const VERSION = JSON.parse(
 
 export function createContext(cfg, overrides = {}) {
   const log = overrides.log || createLog({ debug: cfg.debug });
-  const store = overrides.store || createStore(cfg.stateFile);
+  const store = overrides.store || createStore(cfg.stateFile, { log });
   const dk = overrides.dk || createDokploy({ cfg, log });
   const gh = overrides.gh || createGitHub({ cfg, log, dk });
   const kuma = overrides.kuma || (cfg.kuma.url ? createKuma({ cfg, log }) : null);
-  return { cfg, log, store, dk, gh, kuma, flags: { checksUnavailable: false }, swept: new Set() };
+  const now = overrides.now || Date.now;
+  return {
+    cfg,
+    log,
+    store,
+    dk,
+    gh,
+    kuma,
+    now,
+    flags: { checksUnavailable: false },
+    swept: new Set(),
+  };
+}
+
+const minutes = (ms) =>
+  `${Math.round(ms / 60000)} minute${Math.round(ms / 60000) === 1 ? "" : "s"}`;
+
+// Dokploy didn't answer the pass's first question. The time is kept in the state, so a restart
+// during an outage doesn't start the count again. After OUTAGE_SETTLE_MS the checks still open are
+// closed as "not known" (settleForOutage), so none spins for as long as Dokploy is down.
+async function dokployDown(ctx, error, now) {
+  const { log, store } = ctx;
+  const { state } = store;
+  if (state.dokployDownSince === undefined) {
+    state.dokployDownSince = now;
+    store.save();
+    log.info(
+      `Dokploy is not answering: ${error.message}. Checks still building are closed as "not known" if it stays down for ${minutes(OUTAGE_SETTLE_MS)}.`,
+    );
+  }
+  const down = now - state.dokployDownSince;
+  if (down < OUTAGE_SETTLE_MS) return;
+  const closed = await settleForOutage(ctx);
+  if (closed)
+    log.info(
+      `Dokploy has not answered for ${minutes(down)}: ${closed} open check(s) closed as "not known"; their results follow when it answers again`,
+    );
 }
 
 export async function tick(ctx) {
   const { cfg, log, dk, store } = ctx;
   const { state } = store;
-  const projects = (await dk("GET", "project.all")) || [];
+  const now = (ctx.now || Date.now)();
+  let projects;
+  try {
+    projects = await dk("GET", "project.all");
+    if (!Array.isArray(projects))
+      throw new Error(
+        `Dokploy's project.all answered ${projects === null ? "nothing" : `a ${typeof projects}`}, not a list of projects`,
+      );
+  } catch (e) {
+    await dokployDown(ctx, e, now);
+    throw e;
+  }
+  if (state.dokployDownSince !== undefined) {
+    log.info(`Dokploy answers again, after ${minutes(now - state.dokployDownSince)}`);
+    delete state.dokployDownSince;
+    store.save();
+  }
   // Newer Dokploy versions nest applications under environments; older ones list them on the project.
   const byId = new Map();
   for (const p of projects) {
@@ -116,22 +169,68 @@ async function main() {
     `dokploy-bridge ${VERSION} starting: ${features}; polling ${cfg.dokployUrl} every ${cfg.interval / 1000}s`,
   );
 
+  // A stray error must not take the bridge down silently: a rejection nobody handled is logged
+  // and the loop goes on; an exception that escaped is logged, the state saved, and the process
+  // ends, for Docker's restart policy to start it again in a known state.
+  process.on("unhandledRejection", (e) =>
+    ctx.log.info(`unexpected error, carrying on: ${e?.stack || e}`),
+  );
+  process.on("uncaughtException", (e) => {
+    ctx.log.info(`unexpected error, restarting: ${e?.stack || e}`);
+    try {
+      ctx.store.save();
+    } finally {
+      process.exit(1);
+    }
+  });
+
+  // Stopping: a pass that is under way is let finish (it may be between making something on GitHub
+  // and writing it down), for at most STOP_WAIT_MS, inside Docker's 10 seconds.
+  const STOP_WAIT_MS = 8000;
   let stopping = false;
+  let inTick = false;
+  let wake = () => {};
+  const finish = (code = 0) => {
+    try {
+      ctx.store.save();
+    } finally {
+      process.exit(code);
+    }
+  };
   for (const sig of ["SIGTERM", "SIGINT"])
     process.on(sig, () => {
+      if (stopping) return;
       stopping = true;
-      ctx.log.info(`${sig}: stopping`);
-      process.exit(0);
+      ctx.log.info(`${sig}: stopping${inTick ? " once this pass is done" : ""}`);
+      if (!inTick) finish();
+      setTimeout(() => {
+        ctx.log.info(`the pass did not end within ${STOP_WAIT_MS / 1000}s; stopping now`);
+        finish();
+      }, STOP_WAIT_MS).unref();
+      wake();
     });
+
+  // The same failure on every pass is logged once, and again when it changes or clears.
+  let lastFailure = null;
   while (!stopping) {
+    inTick = true;
     try {
       await tick(ctx);
+      if (lastFailure) ctx.log.info("passes succeed again");
+      lastFailure = null;
     } catch (e) {
-      ctx.log.info(`tick failed: ${e.message}`);
+      if (e.message !== lastFailure) ctx.log.info(`tick failed: ${e.message}`);
+      else ctx.log.debug(`tick failed: ${e.message}`);
+      lastFailure = e.message;
     }
-    if (cfg.once) break;
-    await new Promise((r) => setTimeout(r, cfg.interval));
+    inTick = false;
+    if (stopping || cfg.once) break;
+    await new Promise((r) => {
+      const t = setTimeout(r, cfg.interval);
+      wake = () => (clearTimeout(t), r());
+    });
   }
+  finish();
 }
 
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("/src/index.mjs"))

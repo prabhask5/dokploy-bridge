@@ -129,3 +129,48 @@ test("two ticks: baseline, then a new production deploy is reported through real
     server.close();
   }
 });
+
+// The real process: a SIGTERM during a pass lets the pass end, saves the state, and exits 0.
+test("SIGTERM during a pass waits for it, saves the state, then exits", async () => {
+  const { spawn } = await import("node:child_process");
+  let release;
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, "http://x");
+    if (url.pathname === "/api/project.all") {
+      await new Promise((r) => (release = r)); // the pass is under way until released
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end("[]");
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-e2e-"));
+  const child = spawn(process.execPath, ["src/index.mjs"], {
+    env: {
+      ...process.env,
+      DOKPLOY_API_KEY: "k",
+      DOKPLOY_URL: `http://127.0.0.1:${server.address().port}`,
+      DATA_DIR: dir,
+      HEARTBEAT_FILE: path.join(dir, "hb"),
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let out = "";
+  child.stdout.on("data", (d) => (out += d));
+  child.stderr.on("data", (d) => (out += d));
+  try {
+    while (!release) await new Promise((r) => setTimeout(r, 20));
+    child.kill("SIGTERM");
+    while (!/stopping once this pass is done/.test(out))
+      await new Promise((r) => setTimeout(r, 20));
+    assert.equal(child.exitCode, null, "still running: the pass isn't done");
+    release();
+    const code = await new Promise((r) => child.on("exit", r));
+    assert.equal(code, 0);
+    const state = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+    assert.equal(state.baselined, true, "the pass finished and was saved");
+  } finally {
+    child.kill("SIGKILL");
+    server.close();
+  }
+});

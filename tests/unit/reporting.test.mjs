@@ -12,6 +12,7 @@ import {
   PENDING_TIMEOUT_MS,
 } from "../../src/reporting.mjs";
 import { ctxWith, fakeGitHub, testConfig, app, SHA } from "../support/helpers.mjs";
+import { HttpError } from "../../src/clients.mjs";
 
 const dep = (over = {}) => ({
   deploymentId: "d1",
@@ -124,4 +125,72 @@ test("check output masks env values in the build log", () => {
   assert.match(out.text, /ERROR boom/);
   assert.equal(logTail(a, { logPath }, 1), "ERROR boom");
   assert.match(logTail(a, { logPath: path.join(dir, "missing.log") }, 5), /not readable/);
+});
+
+// A GitHub that fails the calls `fail` matches, as many times as it says, then works.
+function failing(fail) {
+  const { gh, db } = fakeGitHub();
+  const left = new Map(fail.map(([re, n, e]) => [re, { n, e }]));
+  return {
+    db,
+    gh: async (id, method, path, body) => {
+      for (const [re, f] of left)
+        if (f.n > 0 && re.test(`${method} ${path}`)) {
+          f.n--;
+          throw f.e;
+        }
+      return gh(id, method, path, body);
+    },
+  };
+}
+
+test("a rate limit on a check is not a missing permission: checks stay on", async () => {
+  const limited = new HttpError("rate limited", 403, { rateLimited: true });
+  const { gh, db } = failing([[/^POST .*check-runs$/, 1, limited]]);
+  const ctx = ctxWith({ gh });
+  await assert.rejects(report(ctx, app(), dep(), opts), (e) => e.rateLimited);
+  assert.equal(ctx.flags.checksUnavailable, false);
+  assert.equal(db.statuses.length, 0, "no commit status in place of the check");
+  // The next pass carries on with the deployment it already made.
+  await report(ctx, app(), dep(), opts);
+  assert.equal(db.deployments.length, 1);
+  assert.equal(db.checks.length, 1);
+  assert.equal(db.checks[0].conclusion, "success");
+});
+
+test("a check is recorded as soon as it exists, so a failure after it never makes a second", async () => {
+  const boom = new HttpError("GitHub is having a moment", 500);
+  const { gh, db } = failing([[/^POST .*\/statuses\/[0-9a-f]+$/, 1, boom]]);
+  const ctx = ctxWith({ gh, cfg: testConfig({ GITHUB_DEPLOYMENTS: "false" }) });
+  // Checks on, plus a legacy commit status to close: the status fails after the check is made.
+  ctx.store.state.reported.d1 = { status: "running", repo: "me/shortless" };
+  await assert.rejects(report(ctx, app(), dep(), opts));
+  assert.ok(ctx.store.state.reported.d1.check, "the new check is on record");
+  await report(ctx, app(), dep(), opts);
+  assert.equal(db.checks.length, 1, "no second check");
+});
+
+test("markBuilding stopped halfway carries on where it was, making nothing twice", async () => {
+  const boom = new HttpError("GitHub is having a moment", 500);
+  const { gh, db } = failing([[/^POST .*check-runs$/, 1, boom]]);
+  const ctx = ctxWith({ gh });
+  await assert.rejects(markBuilding(ctx, app(), { key: "k", sha: SHA, ...opts }));
+  const p = ctx.store.state.pending.k;
+  assert.equal(p.posted, false);
+  assert.ok(p.gh, "the deployment made before the failure is on record");
+  await markBuilding(ctx, app(), { key: "k", sha: SHA, ...opts });
+  assert.equal(db.deployments.length, 1, "no second deployment");
+  assert.equal(db.checks.length, 1);
+  assert.equal(ctx.store.state.pending.k.posted, true);
+});
+
+test("a pending record with nothing on GitHub yet is simply forgotten when closed", async () => {
+  const boom = new HttpError("GitHub is having a moment", 500);
+  const { gh, db } = failing([[/^POST .*\/deployments$/, 1, boom]]);
+  const ctx = ctxWith({ gh });
+  await assert.rejects(markBuilding(ctx, app(), { key: "k", sha: SHA, ...opts }));
+  await settleStale(ctx, app(), "k", false, false, 0);
+  await settleStale(ctx, app(), "k", false, false, PENDING_TIMEOUT_MS + 1);
+  assert.equal(ctx.store.state.pending.k, undefined);
+  assert.deepEqual(db.calls, [], "nothing was sent to close");
 });

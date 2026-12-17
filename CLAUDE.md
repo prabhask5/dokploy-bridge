@@ -44,4 +44,4 @@ ARCHITECTURE.md ("Outside programs and their quirks") lists every quirk the code
 
 ## Deploying
 
-Runs next to Dokploy on its server, on `dokploy-network`, with `/data` kept between updates (`docker-compose.yml`, or as a Dokploy app with previews off). **Two bridges must never run at once.**
+Runs next to Dokploy on its server, on `dokploy-network`, with `/data` kept between updates: on its own with `docker-compose.yml` (recommended, so it does not depend on what it watches), or as a Dokploy app with previews off. **Two bridges must never run at once.**

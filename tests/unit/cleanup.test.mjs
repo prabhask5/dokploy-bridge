@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { retirePreviewEnv, retireRemovedPreviews, sweepOrphans } from "../../src/cleanup.mjs";
+import { GONE_GRACE_MS } from "../../src/domains.mjs";
 import { syncApp } from "../../src/sync.mjs";
 import { ctxWith, fakeGitHub, testConfig, memoryStore, app, SHA } from "../support/helpers.mjs";
 
@@ -59,6 +60,12 @@ test("retireRemovedPreviews cleans up only previews Dokploy no longer lists", as
     },
   });
   const ctx = ctxWith({ gh, store });
+  let t = 1e12;
+  ctx.now = () => t;
+  // Not on the first pass that misses it: Dokploy may be answering with less for a moment.
+  await retireRemovedPreviews(ctx, app(), new Set(["live"]));
+  assert.equal(db.deployments.length, 2);
+  t += GONE_GRACE_MS;
   await retireRemovedPreviews(ctx, app(), new Set(["live"]));
   assert.deepEqual(Object.keys(store.state.previews).sort(), ["live", "other"]);
   assert.deepEqual(
@@ -99,6 +106,8 @@ test("syncApp end to end: preview reported, then cleaned up when Dokploy removes
   ];
   const dk = async (method, p) => (p.startsWith("previewDeployment.all") ? previews : null);
   const ctx = ctxWith({ gh, dk, store });
+  let t = 1e12;
+  ctx.now = () => t;
   await syncApp(ctx, app(), false);
   assert.deepEqual(
     db.deployments.map((d) => d.environment),
@@ -106,6 +115,9 @@ test("syncApp end to end: preview reported, then cleaned up when Dokploy removes
   );
   assert.equal(db.checks[0].name, "Dokploy Preview");
   previews = [];
+  await syncApp(ctx, app(), false);
+  assert.equal(db.deployments.length, 1, "kept on the first pass that misses it");
+  t += GONE_GRACE_MS;
   await syncApp(ctx, app(), false);
   assert.equal(db.deployments.length, 0);
   assert.ok(!db.envs.has(`${REPO}|Preview (PR #7)`));

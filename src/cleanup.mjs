@@ -3,6 +3,7 @@
 // Deployments: write), then the empty environment is deleted (needs Administration: write; without
 // it the bridge says so once and the empty environment stays under Settings -> Environments).
 import { previewEnvPattern, repoOf } from "./util.mjs";
+import { GONE_GRACE_MS } from "./domains.mjs";
 
 export async function retirePreviewEnv(ctx, a, ghId, repo, env) {
   const { cfg, log, gh } = ctx;
@@ -55,8 +56,23 @@ export async function retirePreviewEnv(ctx, a, ghId, repo, env) {
 export async function retireRemovedPreviews(ctx, a, liveIds) {
   const { log, gh, store } = ctx;
   const repo = repoOf(a);
+  const now = (ctx.now || Date.now)();
   for (const [pdId, rec] of Object.entries(store.state.previews)) {
-    if (rec.repo !== repo || liveIds.has(pdId)) continue;
+    if (rec.repo !== repo) continue;
+    if (liveIds.has(pdId)) {
+      if (rec.goneAt) {
+        delete rec.goneAt;
+        store.save();
+      }
+      continue;
+    }
+    // Missing on two passes at least GONE_GRACE_MS apart: a Dokploy that is restarting can
+    // answer with fewer previews for a moment.
+    if (rec.goneAt === undefined) {
+      rec.goneAt = now;
+      store.save();
+    }
+    if (now - rec.goneAt < GONE_GRACE_MS) continue;
     const ghId = rec.githubId || a.githubId;
     let env = rec.environment;
     if (!env && rec.gh?.length) {

@@ -61,6 +61,10 @@ export const hasDomainSettings = (cfg) =>
   cfg.newDomain.certificate !== undefined ||
   cfg.newDomain.portFromDockerfile;
 
+// How long a domain or app must stay missing from Dokploy's answers before the bridge acts on it:
+// a Dokploy that is restarting or migrating can list fewer apps for a moment.
+export const GONE_GRACE_MS = 5 * 60 * 1000;
+
 export const domainsEnabled = (cfg) => Boolean(cfg.kuma.url) || hasDomainSettings(cfg);
 
 // apps: Map of applicationId -> app fetched this tick (not ignored).
@@ -87,6 +91,10 @@ export async function syncDomains(ctx, apps, listed) {
     for (const d of appDomains(a)) {
       present.add(d.domainId);
       let rec = state.domains[d.domainId];
+      if (rec?.goneAt) {
+        delete rec.goneAt;
+        store.save();
+      }
       if (!rec) {
         rec = state.domains[d.domainId] = {
           appId: a.applicationId,
@@ -156,9 +164,19 @@ export async function syncDomains(ctx, apps, listed) {
 
   // A domain is gone when its app was read this tick without it, or the app itself is gone.
   // Apps that failed to load or are ignored keep their records until we know more.
-  const removed = Object.entries(state.domains).filter(
-    ([id, rec]) => !present.has(id) && (apps.has(rec.appId) || !listed.has(rec.appId)),
-  );
+  // Either way it must have been missing for GONE_GRACE_MS, on two passes at least.
+  const now = (ctx.now || Date.now)();
+  const removed = Object.entries(state.domains).filter(([id, rec]) => {
+    if (present.has(id) || !(apps.has(rec.appId) || !listed.has(rec.appId))) return false;
+    if (rec.goneAt === undefined) {
+      rec.goneAt = now;
+      store.save();
+      log.debug(
+        `domain ${rec.host}: missing from Dokploy; acting on it if still missing in ${GONE_GRACE_MS / 60000} minutes`,
+      );
+    }
+    return now - rec.goneAt >= GONE_GRACE_MS;
+  });
   const deletes = removed.filter(([, rec]) => rec.created && rec.monitorId);
   if (cfg.kuma.url && deletes.length > cfg.kuma.maxDeletes) {
     log.once(

@@ -100,3 +100,15 @@ test("DRY_RUN logs writes instead of sending them; reads still go through", asyn
   assert.match(log.lines.join("\n"), /\[dry-run\] Kuma add Planner/);
   assert.match(log.lines.join("\n"), /\[dry-run\] Kuma editMonitor #7 Site/);
 });
+
+test("a frame that isn't JSON is dropped without taking the bridge down", async () => {
+  const { FakeWS, seen } = fakeServer();
+  const kuma = createKuma({ cfg: cfgWith(), log: recordingLog(), WebSocketImpl: FakeWS });
+  await kuma.connect();
+  assert.doesNotThrow(() => seen.ws.push("42[not json"));
+  assert.deepEqual(
+    kuma.monitors().map((m) => m.id),
+    [7],
+  );
+  assert.ok(await kuma.call("pauseMonitor", 7));
+});

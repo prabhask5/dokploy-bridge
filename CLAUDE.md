@@ -23,8 +23,10 @@ A companion container for a self-hosted Dokploy: GitHub checks and Deployments f
 - **Never surprise the owner.** What existed before the bridge (apps, deployments, domains, monitors made by hand) is recorded and left alone. A setting is added in `src/config.mjs`, `.env.example` and the README's table.
 - **No runtime dependencies.** `src/` imports only `node:` modules; Prettier and ESLint are dev dependencies, and the image holds `package.json` and `src/` only.
 - **Every write respects `DRY_RUN`**: go through `dk()`, `gh()` or `kuma.call()`, never a raw `fetch`.
-- **A check must always end.** Whatever starts an `in_progress` check must leave a path to complete it: `report()`, or `settleStale()` after `PENDING_TIMEOUT_MS`.
-- **An error in one app never stops the others**, and a failed tick is logged and retried.
+- **A check must always end.** Whatever starts an `in_progress` check must leave a path to complete it: `report()`, `settleStale()` after `PENDING_TIMEOUT_MS`, or `settleForOutage()` after `OUTAGE_SETTLE_MS` of Dokploy not answering.
+- **Write down what you make on GitHub as soon as it has an id**, before the next call: a pass can fail or be stopped at any step, and the next one must carry on, never make it twice. The clients never repeat a `POST`.
+- **Nothing is removed on one answer.** Something missing from Dokploy's answers is acted on only after `GONE_GRACE_MS` and two passes (`goneAt`); Dokploy can answer with less for a moment.
+- **An error in one app never stops the others**, and a failed tick is logged and retried. A 403 switches checks off only when it is a missing permission (`e.permission`), never a rate limit (`e.rateLimited`).
 - **The state's shape is a compatibility promise** to running installs: add fields to `state.json`, never rename or repurpose them. Document a new one in ARCHITECTURE.md's State table.
 - **Secrets never reach GitHub unmasked**: anything from a build log goes through `stripAnsi()` and `maskSecrets()` with the app's env, preview env and build args.
 - **Feature code never imports the clients**; it takes them from the context, which is how tests swap in fakes.

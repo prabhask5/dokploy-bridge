@@ -34,7 +34,15 @@ Then push a commit to any app's repository, and its check appears on GitHub with
 
 Run this way, the bridge doesn't depend on the thing it reports on. Dokploy can be updated, reinstalled or broken without taking the bridge down with it, and the bridge never reports its own deploys. To update the bridge, run `git pull && docker compose up -d --build`.
 
-**While Dokploy is down**, the bridge keeps trying on every pass and logs `tick failed` with the reason. After three minutes without a successful pass its container turns unhealthy, so whatever watches your containers notices. Its state is kept in `/data`, so when Dokploy answers again it carries on from where it stopped. Uptime Kuma's monitors run in Kuma, and keep checking your sites whether the bridge or Dokploy is up or not.
+**While Dokploy is down**, the bridge keeps trying on every pass and logs why, once. After three minutes without a successful pass its container turns unhealthy, so whatever watches your containers notices. After ten minutes, the checks still spinning on GitHub are closed as neutral, "Dokploy stopped answering", since nothing can tell how those builds ended. When Dokploy answers again, the bridge logs how long it was gone and posts each of those builds' real result in a new check. Uptime Kuma's monitors run in Kuma, and keep checking your sites whether the bridge or Dokploy is up or not.
+
+### How it stays reliable
+
+- **A check always ends.** Each check and deployment it makes on GitHub is written down as soon as GitHub returns its id, so a pass that fails or is stopped halfway carries on next time instead of leaving a check that spins for ever. A build Dokploy never records is closed two minutes after it stops, and one that was running when Dokploy went down after ten minutes.
+- **Nothing is deleted on a hiccup.** A domain, app or preview must be missing from Dokploy's answers on two passes at least five minutes apart before its monitor or GitHub deployments are removed, and more than `KUMA_MAX_DELETES_PER_TICK` monitor deletions at once are refused.
+- **Brief outages are retried.** Reads and updates that get no answer, or a 502, 503 or 504, are sent again twice within a few seconds. GitHub's rate limit pauses GitHub calls until it resets, without switching checks off. A GitHub token that stops working is replaced.
+- **Stopping is safe.** `docker stop` lets the current pass finish (up to eight seconds) and saves the state before exiting.
+- **The state file survives a power cut.** It is flushed to disk on every write, and the previous copy is kept as `state.json.bak`; if the file is ever damaged, the bridge starts from that copy and says so.
 
 `DOKPLOY_API_KEY` must belong to a Dokploy **owner or admin** (_Settings → Profile → API/CLI_). Only they can read the GitHub App's private key, which the bridge needs to act as that app.
 

@@ -56,7 +56,12 @@ export function createKuma({ cfg, log, WebSocketImpl = globalThis.WebSocket }) {
     const m = /^4([23])(\d*)(\[.*)$/s.exec(data);
     if (!m) return;
     const [, kind, id, json] = m;
-    const arr = JSON.parse(json);
+    let arr;
+    try {
+      arr = JSON.parse(json);
+    } catch {
+      return; // a frame we can't read is dropped; its call, if any, times out
+    }
     if (kind === "3") {
       const a = acks.get(Number(id));
       if (a) {

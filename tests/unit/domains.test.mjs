@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
-import { syncDomains, monitorFor, TAG } from "../../src/domains.mjs";
+import { syncDomains, monitorFor, TAG, GONE_GRACE_MS } from "../../src/domains.mjs";
 import { tick } from "../../src/index.mjs";
 import { ctxWith, testConfig, memoryStore, fakeGitHub, app } from "../support/helpers.mjs";
 
@@ -127,8 +127,14 @@ function setup(env = { ...KUMA, ...DOMAINS }, kumaOpts) {
   const { kuma, db } = fakeKuma(kumaOpts);
   const ctx = ctxWith({ dk, gh, cfg: testConfig(env), store: memoryStore() });
   ctx.kuma = kuma;
-  const run = (apps, listed = apps.map((a) => a.applicationId)) =>
-    syncDomains(ctx, new Map(apps.map((a) => [a.applicationId, a])), new Set(listed));
+  // Each run is a pass GONE_GRACE_MS after the last, so something missing on two runs in a row
+  // has been missing long enough to act on.
+  let t = 1e12;
+  ctx.now = () => t;
+  const run = (apps, listed = apps.map((a) => a.applicationId)) => {
+    t += GONE_GRACE_MS;
+    return syncDomains(ctx, new Map(apps.map((a) => [a.applicationId, a])), new Set(listed));
+  };
   return { ctx, writes, db, run, state: ctx.store.state };
 }
 
@@ -269,6 +275,7 @@ test("with KUMA_ADOPT=false a monitor you made for the host is used and never de
   assert.equal(db.calls.filter((c) => c[0] === "add").length, 0);
   assert.equal(state.domains.d1.monitorId, 2);
   await run([stellar({ domains: [] })]);
+  await run([stellar({ domains: [] })]);
   assert.equal(db.calls.filter((c) => c[0] === "deleteMonitor").length, 0);
   assert.equal(state.domains.d1, undefined);
 });
@@ -283,7 +290,15 @@ test("removing the domain or the app deletes the monitor; a failed read doesn't"
   await run([], ["st"]);
   assert.ok(state.domains.d1);
 
-  // The domain was removed from the app.
+  // The domain was removed from the app: nothing happens on the first pass that misses it...
+  await run([stellar({ domains: [] })]);
+  assert.equal(db.calls.filter((c) => c[0] === "deleteMonitor").length, 0);
+  assert.ok(state.domains.d1.goneAt);
+  // ...and coming back clears that...
+  await run([stellar({ domains: [dom()] })]);
+  assert.equal(state.domains.d1.goneAt, undefined);
+  // ...but missing on two passes GONE_GRACE_MS apart, it goes.
+  await run([stellar({ domains: [] })]);
   await run([stellar({ domains: [] })]);
   assert.deepEqual(
     db.calls.filter((c) => c[0] === "deleteMonitor"),
@@ -294,6 +309,7 @@ test("removing the domain or the app deletes the monitor; a failed read doesn't"
   // The whole app was deleted.
   await run([stellar({ domains: [dom({ domainId: "d2" })] })]);
   await run([]);
+  await run([]);
   assert.equal(db.calls.filter((c) => c[0] === "deleteMonitor").length, 2);
   assert.deepEqual(state.domains, {});
 });
@@ -303,6 +319,7 @@ test("more deletions than KUMA_MAX_DELETES_PER_TICK deletes none", async () => {
   const two = [dom(), dom({ domainId: "d2", host: "p2.example.com" })];
   await run([stellar()]);
   await run([stellar({ domains: two })]);
+  await run([]);
   await run([]);
   assert.equal(db.calls.filter((c) => c[0] === "deleteMonitor").length, 0);
   assert.equal(Object.keys(state.domains).length, 2);
@@ -349,6 +366,8 @@ test("a tick leaves the monitors of apps that are ignored or fail to load", asyn
   const cfg = testConfig({ ...KUMA, HEARTBEAT_FILE: path.join(dir, "hb") });
   const ctx = ctxWith({ dk, gh: fakeGitHub().gh, store, cfg });
   ctx.kuma = kuma;
+  let t = 1e12;
+  ctx.now = () => t;
   store.state.domains = {
     d1: { appId: "st", host: "planner.example.com", origin: "new", monitorId: 2, created: true },
     d2: { appId: "off", host: "planner.example.com", origin: "new", monitorId: 3, created: true },
@@ -358,6 +377,13 @@ test("a tick leaves the monitors of apps that are ignored or fail to load", asyn
   assert.deepEqual(Object.keys(store.state.domains), ["d1", "d2"]);
   assert.equal(db.calls.length, 0);
   apps = {};
+  await tick(ctx);
+  assert.equal(
+    Object.keys(store.state.domains).length,
+    2,
+    "not on the first pass that misses them",
+  );
+  t += GONE_GRACE_MS;
   await tick(ctx);
   assert.deepEqual(store.state.domains, {}, "both apps deleted: their monitors go");
 });
@@ -406,6 +432,7 @@ test("a monitor the bridge made is paused while its app is stopped", async () =>
   assert.deepEqual(db.calls.at(-1), ["pauseMonitor", id]);
 
   // removed while stopped: deleted as before
+  await run([]);
   await run([]);
   assert.deepEqual(db.calls.at(-1), ["deleteMonitor", id]);
   assert.equal(state.domains.d1, undefined);
@@ -496,6 +523,7 @@ test("a hand-made monitor for a new domain is taken over with its id and history
   assert.equal(db.calls.length, calls, "taken over once");
   await run([stopped({ domains: [dom()] })]);
   assert.deepEqual(db.calls.at(-1), ["pauseMonitor", 19]);
+  await run([stellar({ domains: [] })]);
   await run([stellar({ domains: [] })]);
   assert.deepEqual(db.calls.at(-1), ["deleteMonitor", 19]);
 });

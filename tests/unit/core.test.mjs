@@ -11,7 +11,14 @@ import { createStore } from "../../src/store.mjs";
 import { createLog } from "../../src/log.mjs";
 import { createDokploy, createGitHub, HttpError } from "../../src/clients.mjs";
 import { tick } from "../../src/index.mjs";
-import { ctxWith, fakeGitHub, memoryStore, recordingLog, testConfig } from "../support/helpers.mjs";
+import {
+  app,
+  ctxWith,
+  fakeGitHub,
+  memoryStore,
+  recordingLog,
+  testConfig,
+} from "../support/helpers.mjs";
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "bridge-"));
 
@@ -41,6 +48,34 @@ test("store: a damaged file is an error, never silently replaced", () => {
   fs.writeFileSync(file, "{ not json");
   assert.throws(() => createStore(file), /cannot read state file/);
   assert.equal(fs.readFileSync(file, "utf8"), "{ not json");
+});
+
+test("store: a damaged file falls back to the copy from the write before, and is kept", () => {
+  const dir = tmp();
+  const file = path.join(dir, "state.json");
+  const first = createStore(file);
+  first.state.baselined = true;
+  first.save(); // no .bak yet: nothing was there before
+  first.state.reported.d1 = { status: "done" };
+  first.save(); // .bak holds the first write
+  fs.writeFileSync(file, "{ cut short");
+  const log = recordingLog();
+  const { state, save } = createStore(file, { log });
+  assert.equal(state.baselined, true);
+  assert.deepEqual(state.reported, {}, "the write before, not the damaged one");
+  assert.match(log.lines[0], /could not be read .*using .*state\.json\.bak/);
+  const damaged = fs.readdirSync(dir).filter((f) => f.startsWith("state.json.damaged-"));
+  assert.equal(damaged.length, 1);
+  assert.equal(fs.readFileSync(path.join(dir, damaged[0]), "utf8"), "{ cut short");
+  // the next write keeps a good .bak, never the damaged file
+  save();
+  assert.equal(JSON.parse(fs.readFileSync(`${file}.bak`, "utf8")).baselined, true);
+});
+
+test("store: a file that is JSON but not an object counts as damaged", () => {
+  const file = path.join(tmp(), "state.json");
+  fs.writeFileSync(file, "[]");
+  assert.throws(() => createStore(file), /cannot read state file.*not a JSON object/);
 });
 
 // ---------------------------------------------------------------- log
@@ -108,6 +143,7 @@ test("dokploy: an unreachable server says which network to join", async () => {
   const dk = createDokploy({
     cfg: testConfig(),
     log: recordingLog(),
+    sleep: async () => {},
     fetchImpl: async () => {
       throw Object.assign(new Error("fetch failed"), { cause: { code: "ENOTFOUND" } });
     },
@@ -127,6 +163,50 @@ test("dokploy: DRY_RUN sends reads but only logs writes", async () => {
   assert.equal(await dk("POST", "application.update", { applicationId: "a" }), null);
   assert.equal(sent, 1);
   assert.match(log.lines[0], /\[dry-run\] Dokploy POST application\.update/);
+});
+
+const noSleep = async () => {};
+
+test("dokploy: a read is retried on 502/503/504 and on no answer, then given up", async () => {
+  let n = 0;
+  const flaky = createDokploy({
+    cfg: testConfig(),
+    log: recordingLog(),
+    sleep: noSleep,
+    fetchImpl: async () => (++n === 1 ? response(503, "busy") : response(200, [1])),
+  });
+  assert.deepEqual(await flaky("GET", "project.all"), [1]);
+  assert.equal(n, 2);
+  let tries = 0;
+  const down = createDokploy({
+    cfg: testConfig(),
+    log: recordingLog(),
+    sleep: noSleep,
+    fetchImpl: async () => {
+      tries++;
+      throw Object.assign(new Error("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+    },
+  });
+  await assert.rejects(down("GET", "project.all"), /ECONNREFUSED/);
+  assert.equal(tries, 3, "once and two retries");
+});
+
+test("dokploy: a write is never repeated, and an answer that isn't JSON says so", async () => {
+  let tries = 0;
+  const dk = createDokploy({
+    cfg: testConfig(),
+    log: recordingLog(),
+    sleep: noSleep,
+    fetchImpl: async () => (tries++, response(503, "busy")),
+  });
+  await assert.rejects(dk("POST", "domain.update", {}), (e) => e.status === 503);
+  assert.equal(tries, 1);
+  const html = createDokploy({
+    cfg: testConfig(),
+    log: recordingLog(),
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => "<html>proxy</html>" }),
+  });
+  await assert.rejects(html("GET", "project.all"), /not JSON.*DOKPLOY_URL/);
 });
 
 // ---------------------------------------------------------------- GitHub client
@@ -213,6 +293,111 @@ test("github: a missing permission is a 403 HttpError with a pointer to the READ
     assert.match(e.message, /missing a permission/);
     return true;
   });
+});
+
+// A GitHub client whose API answers come from answer(url, init, n), n counting API calls.
+function scriptedGitHub(answer, { now } = {}) {
+  const { privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const log = recordingLog();
+  const tokens = [];
+  let n = 0;
+  let providerReads = 0;
+  const gh = createGitHub({
+    cfg: testConfig(),
+    log,
+    sleep: async () => {},
+    ...(now ? { now } : {}),
+    dk: async () => (
+      providerReads++,
+      {
+        githubAppId: 1,
+        githubInstallationId: 2,
+        githubPrivateKey: privateKey.export({ type: "pkcs1", format: "pem" }),
+      }
+    ),
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/access_tokens")) {
+        tokens.push(`t${tokens.length + 1}`);
+        return response(201, { token: tokens.at(-1) });
+      }
+      return answer(url, init, ++n);
+    },
+  });
+  return { gh, log, tokens, calls: () => n, providerReads: () => providerReads };
+}
+
+const withHeaders = (res, headers) => ({ ...res, headers: new Headers(headers) });
+
+test("github: a rate limit is not a missing permission, and pauses GitHub calls until it ends", async () => {
+  let t = 1e12;
+  const { gh, log, calls } = scriptedGitHub(
+    () =>
+      withHeaders(response(403, { message: "API rate limit exceeded" }), {
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-reset": String(t / 1000 + 120),
+      }),
+    { now: () => t },
+  );
+  await assert.rejects(gh("g1", "POST", "/repos/me/web/check-runs", {}), (e) => {
+    assert.equal(e.status, 403);
+    assert.equal(e.rateLimited, true);
+    assert.equal(e.permission, undefined);
+    return true;
+  });
+  assert.match(log.lines.join("\n"), /rate limit reached; no GitHub calls until/);
+  // Until the reset nothing is sent at all.
+  await assert.rejects(gh("g1", "GET", "/x"), (e) => e.rateLimited === true);
+  assert.equal(calls(), 1);
+  t += 121000;
+  await assert.rejects(gh("g1", "GET", "/x"));
+  assert.equal(calls(), 2, "sent again once the limit has passed");
+});
+
+test("github: a 429 with Retry-After pauses for that long", async () => {
+  let t = 1e12;
+  const { gh } = scriptedGitHub(() => withHeaders(response(429, {}), { "retry-after": "30" }), {
+    now: () => t,
+  });
+  await assert.rejects(gh("g1", "GET", "/x"), (e) => e.retryAt === t + 30000);
+});
+
+test("github: a token GitHub refuses (401) is replaced once, with the App read again", async () => {
+  const { gh, tokens, providerReads } = scriptedGitHub((url, init, n) =>
+    n === 1
+      ? response(401, { message: "Bad credentials" })
+      : response(200, { auth: init.headers.authorization }),
+  );
+  assert.deepEqual(await gh("g1", "GET", "/x"), { auth: "Bearer t2" });
+  assert.deepEqual(tokens, ["t1", "t2"]);
+  assert.equal(providerReads(), 2);
+});
+
+test("github: reads and updates are retried on 502; a POST that creates is not", async () => {
+  const patch = scriptedGitHub((url, init, n) =>
+    n < 3 ? response(502, "bad gateway") : response(200, { ok: 1 }),
+  );
+  assert.deepEqual(await patch.gh("g1", "PATCH", "/repos/me/web/check-runs/5", {}), { ok: 1 });
+  assert.equal(patch.calls(), 3);
+  const create = scriptedGitHub(() => response(502, "bad gateway"));
+  await assert.rejects(
+    create.gh("g1", "POST", "/repos/me/web/check-runs", {}),
+    (e) => e.status === 502,
+  );
+  assert.equal(
+    create.calls(),
+    1,
+    "it may have been made: the next pass finds out from the records",
+  );
+});
+
+test("github: a missing permission is marked as one", async () => {
+  const { gh } = scriptedGitHub(() =>
+    response(403, { message: "Resource not accessible by integration" }),
+  );
+  await assert.rejects(
+    gh("g1", "POST", "/repos/me/web/check-runs", {}),
+    (e) => e.permission === true,
+  );
 });
 
 test("github: DRY_RUN gives writes fake negative ids and never asks for a token", async () => {
@@ -321,6 +506,133 @@ test("tick: Dokploy being down fails the tick and leaves no fresh heartbeat", as
   });
   await assert.rejects(tick(ctx), /cannot reach Dokploy/);
   assert.equal(fs.existsSync(heartbeat), false);
+});
+
+test("tick: an answer from Dokploy that is not a list of projects fails the pass", async () => {
+  const { ctx, heartbeat } = tickCtx(async () => ({ error: "maintenance" }));
+  await assert.rejects(tick(ctx), /not a list of projects/);
+  assert.equal(fs.existsSync(heartbeat), false);
+});
+
+// ---------------------------------------------------------------- tick: Dokploy outage
+
+test("outage: open checks close as 'not known' after 10 minutes, and get their result after", async () => {
+  const SHA = "a".repeat(40);
+  const { gh, db } = fakeGitHub();
+  let up = true;
+  let deps = [{ deploymentId: "dep1", status: "running", description: `Commit: ${SHA}` }];
+  const pend = { status: "running", repo: "me/web", sha: "b".repeat(40) };
+  const projects = () => [{ environments: [{ applications: [brief("web")] }] }];
+  const dk = async (m, p) => {
+    if (!up) throw new Error("cannot reach Dokploy at http://dokploy:3000 (ECONNREFUSED)");
+    if (p === "project.all") return projects();
+    if (p.startsWith("application.one"))
+      return app({
+        applicationId: "web",
+        name: "web",
+        applicationStatus: "done",
+        deployments: deps,
+      });
+    if (p.startsWith("previewDeployment.all")) return [];
+    throw new Error(`unexpected ${m} ${p}`);
+  };
+  const dir = tmp();
+  const ctx = ctxWith({
+    cfg: testConfig({ HEARTBEAT_FILE: path.join(dir, "hb") }),
+    // an app the bridge already knows, so no new-app settings are applied
+    store: memoryStore({ apps: { web: { baseline: true } } }),
+    gh,
+    dk,
+  });
+  let t = 1e12;
+  ctx.now = () => t;
+  await tick(ctx); // the running deployment gets an in-progress check
+  assert.equal(db.checks.length, 1);
+  assert.equal(db.checks[0].status, "in_progress");
+  // A check posted while building with no record yet, also open.
+  ctx.store.state.pending["web|prod"] = {
+    ...pend,
+    githubId: "g",
+    gh: undefined,
+    check: undefined,
+    checkName: "Dokploy",
+    environment: "Production",
+    statusPosted: true,
+  };
+
+  up = false;
+  await assert.rejects(tick(ctx));
+  assert.equal(ctx.store.state.dokployDownSince, t);
+  assert.equal(db.checks[0].status, "in_progress", "nothing closed yet");
+  t += 9 * 60000;
+  await assert.rejects(tick(ctx));
+  assert.equal(db.checks[0].status, "in_progress");
+  t += 2 * 60000;
+  await assert.rejects(tick(ctx));
+  assert.equal(db.checks[0].status, "completed");
+  assert.equal(db.checks[0].conclusion, "neutral");
+  assert.equal(ctx.store.state.reported.dep1.outage, true);
+  assert.deepEqual(ctx.store.state.pending, {});
+  assert.ok(
+    db.statuses.some((x) => x.state === "error" && /stopped answering/.test(x.description)),
+  );
+  assert.match(
+    ctx.log.lines.join("\n"),
+    /has not answered for 11 minutes: 2 open check\(s\) closed/,
+  );
+  // A further failing pass changes nothing more.
+  const calls = db.calls.length;
+  await assert.rejects(tick(ctx));
+  assert.equal(db.calls.length, calls);
+
+  // Back, and the build had succeeded: its result comes in a new check.
+  up = true;
+  deps = [{ ...deps[0], status: "done" }];
+  t += 60000;
+  await tick(ctx);
+  assert.equal(ctx.store.state.dokployDownSince, undefined);
+  assert.match(ctx.log.lines.join("\n"), /Dokploy answers again, after 12 minutes/);
+  assert.equal(db.checks.length, 2);
+  assert.equal(db.checks[1].conclusion, "success");
+  assert.equal(ctx.store.state.reported.dep1.outage, undefined);
+});
+
+test("outage: a build still running when Dokploy is back gets a new in-progress check", async () => {
+  const SHA = "c".repeat(40);
+  const { gh, db } = fakeGitHub();
+  const deps = [{ deploymentId: "dep1", status: "running", description: `Commit: ${SHA}` }];
+  let up = true;
+  const dk = async (m, p) => {
+    if (!up) throw new Error("down");
+    if (p === "project.all") return [{ applications: [brief("web")] }];
+    if (p.startsWith("application.one"))
+      return app({
+        applicationId: "web",
+        name: "web",
+        applicationStatus: "done",
+        deployments: deps,
+      });
+    return [];
+  };
+  const ctx = ctxWith({
+    cfg: testConfig({ HEARTBEAT_FILE: path.join(tmp(), "hb") }),
+    // an app the bridge already knows, so no new-app settings are applied
+    store: memoryStore({ apps: { web: { baseline: true } } }),
+    gh,
+    dk,
+  });
+  let t = 1e12;
+  ctx.now = () => t;
+  await tick(ctx);
+  up = false;
+  await assert.rejects(tick(ctx));
+  t += 10 * 60000;
+  await assert.rejects(tick(ctx));
+  assert.equal(db.checks[0].conclusion, "neutral");
+  up = true;
+  await tick(ctx);
+  assert.equal(db.checks.length, 2);
+  assert.equal(db.checks[1].status, "in_progress");
 });
 
 // ---------------------------------------------------------------- health check

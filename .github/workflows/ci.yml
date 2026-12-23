@@ -1,5 +1,5 @@
-# Managed by prabhask5/standards (reconcile). The pipeline lives there; this repository's stages
-# are in tests/ci.toml. Edit that file, not this one.
+# Managed by prabhask5/standards, which finds and runs this repository's tests. What it cannot see
+# for itself is in tests/ci.toml. Edit that file, not this one.
 name: CI
 run-name: ${{ startsWith(github.ref, 'refs/tags/') && format('Release {0}', github.ref_name) || '' }}
 
@@ -9,36 +9,33 @@ on:
     branches: [main]
     tags: ["*"]
   schedule:
-    - cron: "23 7 * * *" # nightly stages, if tests/ci.toml has any
+    - cron: "23 7 * * *" # everything, on every system
   workflow_dispatch:
     inputs:
       mode:
         description: What to run
         type: choice
-        options: [ci, nightly, deploy]
-        default: ci
-      args:
-        description: Passed to every stage as CI_ARGS
-        type: string
-        default: ""
+        options: [main, nightly]
+        default: main
 
 concurrency:
   group: ci-${{ github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || 'run' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# The most a job of standards may ask for; each asks for its own.
 permissions:
   contents: write
   packages: write
   id-token: write
   attestations: write
-  deployments: write
-  pull-requests: read
+  pull-requests: write
+  issues: write
+  statuses: write
   actions: read
 
 jobs:
   ci:
-    uses: prabhask5/standards/.github/workflows/pipeline.yml@main
+    uses: prabhask5/standards/.github/workflows/standards.yml@v2
     secrets: inherit
     with:
       mode: ${{ inputs.mode || 'auto' }}
-      args: ${{ inputs.args || '' }}

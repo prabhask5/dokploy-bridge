@@ -243,7 +243,6 @@ src/         the bridge: main loop, Dokploy, GitHub and Uptime Kuma clients, the
 tests/       every test: unit, end to end against fake Dokploy and GitHub servers, the image
 docs/        development guide
 dev/         a local Uptime Kuma for development
-scripts/     check-links.mjs, run in CI
 assets/      the icon (icon.svg; icon.png to upload as the Dokploy app's icon)
 ```
 

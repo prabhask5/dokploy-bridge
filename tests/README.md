@@ -7,8 +7,7 @@ tests/
   support/helpers.mjs   test doubles: fake GitHub, in-memory store, recording log, test config
   unit/                 one file per module in src/, no network (core.test.mjs: store, log, clients, tick, health check)
   e2e/                  whole ticks of the main loop, real HTTP clients, fake servers
-  image.test.sh         the built Docker image (needs Docker)
-  ci.toml               the CI stages that run all of the above
+  image.toml            what the built Docker image must do
 ```
 
 ## Running
@@ -18,7 +17,7 @@ tests/
 | `pnpm test`                                                   | nothing | every `tests/**/*.test.mjs` |
 | `node --test tests/unit/cleanup.test.mjs`                     | nothing | one file                    |
 | `node --test --test-name-pattern=sweep "tests/**/*.test.mjs"` | nothing | tests whose name matches    |
-| `tests/image.test.sh`                                         | Docker  | the image                   |
+| `standards run image`                                         | Docker  | the image                   |
 
 The runner is Node's built-in `node:test`, so there's nothing to install for it.
 

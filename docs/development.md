@@ -16,16 +16,15 @@ The bridge itself has no dependencies. The ones `pnpm install` brings are Pretti
 
 ## Commands
 
-| Command                        | What it does                                                               |
-| ------------------------------ | -------------------------------------------------------------------------- |
-| `pnpm test`                    | Every test under `tests/` (Node's built-in runner; no services, ~1 second) |
-| `pnpm lint`                    | ESLint                                                                     |
-| `pnpm format` / `format:check` | Prettier: rewrite, or only check                                           |
-| `node scripts/check-links.mjs` | The relative links in the Markdown files resolve                           |
-| `tests/image.test.sh`          | Builds the Docker image and checks it (needs Docker)                       |
-| `pnpm start`                   | Runs the bridge with the current environment                               |
+| Command                        | What it does                                                                    |
+| ------------------------------ | ------------------------------------------------------------------------------- |
+| `pnpm test`                    | Every test under `tests/` (Node's built-in runner; no services, ~1 second)      |
+| `pnpm lint`                    | ESLint                                                                          |
+| `pnpm format` / `format:check` | Prettier: rewrite, or only check                                                |
+| `standards run image`          | Builds the Docker image and checks it against `tests/image.toml` (needs Docker) |
+| `pnpm start`                   | Runs the bridge with the current environment                                    |
 
-CI runs the same commands, as the stages in [`tests/ci.toml`](../tests/ci.toml): `static`, `unit` and `image`. The pre-push hook runs that file's `[quick]` list. Skip it once with `git push --no-verify`.
+CI is [prabhask5/standards](https://github.com/prabhask5/standards), which finds and runs all of it by itself. With its command [installed](https://github.com/prabhask5/standards#on-your-computer), `standards check` runs the format, the lint and the tests your change can affect, as the pre-push hook does before every push. Skip it once with `git push --no-verify`.
 
 One test file, or the tests whose name matches:
 

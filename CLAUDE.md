@@ -16,7 +16,7 @@ A companion container for a self-hosted Dokploy: GitHub checks and Deployments f
 | `src/domains.mjs`                     | `NEW_DOMAIN_*` settings and monitors                                                                      |
 | `src/access.mjs`                      | Cloudflare Access in front of domains (`access:`, `exempt:`)                                              |
 | `src/util.mjs`                        | Pure helpers                                                                                              |
-| `tests/`                              | `unit/`, `e2e/`, `image.test.sh`, `ci.toml`; helpers in `support/`                                        |
+| `tests/`                              | `unit/`, `e2e/`, `image.toml` (what the image must do); helpers in `support/`                             |
 | `dev/compose.yml`                     | A local Uptime Kuma 1.23                                                                                  |
 
 ## Rules

@@ -1,0 +1,38 @@
+# What the built image must do, checked by standards (`standards run image`, needs Docker). It starts only
+# with settings, so it is not started here without them: each check runs a container of its own.
+start = false
+
+[config]
+volumes = ["/data"]
+healthcheck = "src/healthcheck.mjs"
+
+[[check]]
+name = "refuses to start without an API key"
+run = ""
+says = "DOKPLOY_API_KEY is required"
+exit = 1
+
+[[check]]
+name = "reports a bad setting"
+run = ""
+env = { DOKPLOY_API_KEY = "k", KUMA_URL = "ftp://x" }
+says = "KUMA_URL must be an http(s) URL"
+
+[[check]]
+name = "a pass that cannot reach Dokploy says why, and ends"
+run = ""
+env = { DOKPLOY_API_KEY = "k", DOKPLOY_URL = "http://127.0.0.1:9", ONCE = "true" }
+matches = 'dokploy-bridge \d+\.\d+\.\d+ starting'
+says = "same Docker network as Dokploy"
+
+[[check]]
+name = "holds package.json and src/ only"
+entrypoint = "sh"
+run = "-c 'cd /app && find . -type f -not -path \"./src/*\"'"
+body = "./package.json"
+
+[[check]]
+name = "unhealthy before the first pass"
+entrypoint = "node"
+run = "src/healthcheck.mjs"
+says = "no heartbeat yet"

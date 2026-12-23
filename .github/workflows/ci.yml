@@ -1,7 +1,7 @@
 # Managed by prabhask5/standards, which finds and runs this repository's tests. What it cannot see
 # for itself is in tests/ci.toml. Edit that file, not this one.
 name: CI
-run-name: ${{ startsWith(github.ref, 'refs/tags/') && format('Release {0}', github.ref_name) || '' }}
+run-name: ${{ startsWith(github.ref, 'refs/tags/') && format('Release {0}', github.ref_name) || inputs.suite && format('One suite, {0}', inputs.suite) || '' }}
 
 on:
   pull_request:
@@ -22,9 +22,15 @@ on:
         type: choice
         options: [minor, patch, major, pre]
         default: minor
+      suite:
+        description: "Only this suite (name, or name@system)"
+        type: string
+      tests:
+        description: "With a suite: only these of its tests, one a line"
+        type: string
 
 concurrency:
-  group: ci-${{ github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || 'run' }}
+  group: ci-${{ github.ref }}-${{ inputs.suite || (github.event_name == 'schedule' && 'nightly' || 'run') }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # The most a job of standards may ask for; each asks for its own.
@@ -45,3 +51,5 @@ jobs:
     with:
       mode: ${{ inputs.mode || 'auto' }}
       release: ${{ inputs.mode == 'release' && inputs.release || '' }}
+      suite: ${{ inputs.suite || '' }}
+      tests: ${{ inputs.tests || '' }}

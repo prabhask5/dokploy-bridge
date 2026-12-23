@@ -1,6 +1,7 @@
-// HTTP clients for the Dokploy API (API key) and the GitHub API (as Dokploy's own GitHub App).
+// HTTP clients for the Dokploy API (API key), the GitHub API (as Dokploy's own GitHub App) and
+// Cloudflare's Access API (API token).
 //
-// Both retry what is safe to retry: a request that never got an answer, or an answer of 502, 503
+// All retry what is safe to retry: a request that never got an answer, or an answer of 502, 503
 // or 504, is sent again twice more (after 1 s, then 3 s), but only for methods that change nothing
 // when repeated. A POST that creates something is never repeated here: it may have been created
 // before the connection broke, and the caller's next pass finds out from its own records.
@@ -249,6 +250,62 @@ export function createGitHub({
       );
     }
     return parseJson(text, `GitHub ${method} ${path}`);
+  };
+}
+
+// Cloudflare's Access API: cf(method, path, body), with path below the account's access/. Returns
+// the answer's `result`; a list comes whole, page after page.
+export function createCloudflare({ cfg, log, fetchImpl = fetch, sleep = realSleep }) {
+  let fakeId = 0;
+  const base = `https://api.cloudflare.com/client/v4/accounts/${cfg.access.account}/access`;
+
+  async function call(method, path, body) {
+    const res = await withRetries(
+      method,
+      () =>
+        fetchImpl(`${base}/${path}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${cfg.access.token}`,
+            "content-type": "application/json",
+            "user-agent": UA,
+          },
+          body: body ? JSON.stringify(body) : undefined,
+          signal: AbortSignal.timeout(30000),
+        }).catch((e) => {
+          throw new NetworkError(`cannot reach Cloudflare (${reason(e)})`, { cause: e });
+        }),
+      sleep,
+    ).catch(unwrap);
+    const text = await res.text();
+    if (!res.ok) {
+      const hint =
+        res.status === 401 || res.status === 403
+          ? ' (is CLOUDFLARE_API_TOKEN valid, with the permissions in README "Cloudflare Access"?)'
+          : "";
+      throw new HttpError(
+        `Cloudflare ${method} ${path} -> ${res.status} ${text.slice(0, 300)}${hint}`,
+        res.status,
+      );
+    }
+    return parseJson(text, `Cloudflare ${method} ${path}`);
+  }
+
+  return async function cf(method, path, body) {
+    if (cfg.dryRun && isWrite(method)) {
+      log.info(`[dry-run] Cloudflare ${method} ${path} ${body?.name || ""}`);
+      return method === "DELETE" ? null : { id: `dry-run-${++fakeId}` };
+    }
+    if (method !== "GET") return (await call(method, path, body))?.result;
+    const all = [];
+    for (let page = 1; ; page++) {
+      const answer = await call("GET", `${path}?page=${page}&per_page=100`);
+      if (!Array.isArray(answer?.result))
+        throw new Error(`Cloudflare GET ${path} did not answer with a list`);
+      all.push(...answer.result);
+      const pages = answer.result_info?.total_pages;
+      if (pages ? page >= pages : answer.result.length < 100) return all;
+    }
   };
 }
 

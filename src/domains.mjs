@@ -42,10 +42,10 @@ export function claimedBy(m, keepTags) {
 
 // Monitors whose URL is what they check; any other type never matches a domain.
 const URL_TYPES = new Set(["http", "keyword", "json-query"]);
-const checksHost = (m, host) =>
+export const checksHost = (m, host) =>
   URL_TYPES.has(m.type || "http") && hostOf(m.url) === host.toLowerCase();
 
-const appDomains = (a) =>
+export const appDomains = (a) =>
   (a.domains || []).filter(
     (d) => d.domainId && d.host && (d.domainType || "application") === "application",
   );

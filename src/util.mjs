@@ -86,6 +86,46 @@ export function monitorMarkers(description = "") {
   };
 }
 
+// The lines of an app's description that put its domains behind Cloudflare Access:
+// "access: protected" (exempt: the paths left open) or "access: public" (exempt: the paths
+// behind the sign-in). mode is undefined without a readable access: line; invalid: there is one,
+// but it says neither.
+export function accessMarkers(description = "") {
+  const lines = (key) =>
+    [...(description || "").matchAll(new RegExp(`^[ \\t]*${key}[ \\t]*:(.*)$`, "gim"))].map((m) =>
+      m[1].trim(),
+    );
+  const [said] = lines("access");
+  const mode = said?.toLowerCase();
+  const warnings = [];
+  const valid = mode === "protected" || mode === "public";
+  if (said !== undefined && !valid)
+    warnings.push(
+      `access: must be "protected" or "public", got "${said}"; its protection stays as it was`,
+    );
+  const exempt = [];
+  for (const raw of lines("exempt").flatMap((l) => l.replace(/^\[|\]$/g, "").split(","))) {
+    const given = raw.trim();
+    if (!given) continue;
+    // "/api/*" would leave out "/api" itself; "/api" is both.
+    const path = `/${given.replace(/^\/+/, "")}`.replace(/(\/\**)+$/, "");
+    if (!path) warnings.push(`exempt: "${given}" is the whole domain, not a path; ignored`);
+    else if (/[\s?#]|:\/\//.test(path))
+      warnings.push(`exempt: "${given}" is not a path like /api/public; ignored`);
+    else if (!exempt.includes(path)) exempt.push(path);
+  }
+  if (exempt.length && said === undefined)
+    warnings.push("exempt: does nothing without an access: line");
+  if (mode === "public" && !exempt.length)
+    warnings.push("access: public without exempt: paths protects nothing");
+  return {
+    mode: valid ? mode : undefined,
+    invalid: said !== undefined && !valid,
+    exempt,
+    warnings,
+  };
+}
+
 // The port a Dockerfile's image listens on: the first port of the last EXPOSE in the stage that
 // gets built (the last stage, or `target` when Dokploy builds a named stage).
 export function exposedPort(dockerfile, target) {

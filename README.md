@@ -12,6 +12,7 @@ Vercel-style GitHub integration for a self-hosted [Dokploy](https://dokploy.com)
 - **Settings for new apps.** Apps you create can start with rollbacks, your build type and your preview settings (wildcard domain, HTTPS, certificate, limit, collaborators only), set once from `NEW_APP_*` variables. For apps from GitHub, the preview port follows the app's first domain, and previews use the production environment variables until you set your own.
 - **Domains that just work.** A domain you add can get HTTPS, your certificate setting and the port from the app's Dockerfile `EXPOSE`, set once from `NEW_DOMAIN_*` variables, so you only type the host.
 - **Uptime monitors.** With [Uptime Kuma](https://github.com/louislam/uptime-kuma) 1.23, a domain you add gets a monitor once the app has deployed. Removing the domain or the app deletes the monitor; stopping the app pauses it until the app runs again. A monitor you made by hand for a Dokploy domain is taken over, with its history. Every monitor the bridge looks after carries the `dokploy-bridge` tag. Preview domains get none. See [Uptime monitors](#uptime-monitors).
+- **A sign-in in front of an app.** `access: protected` in an app's description puts its domains behind Cloudflare Access (email and one-time PIN), with the paths you list left open. The path Uptime Kuma checks always stays open. See [Cloudflare Access](#cloudflare-access).
 - **Leaves what exists alone.** On its first run the bridge only records the apps and deployments already there; it doesn't change or report them.
 
 ## Self-hosting
@@ -97,6 +98,7 @@ Only `DOKPLOY_API_KEY` is required. All of them are listed with their defaults i
 | `KUMA_ADOPT`                                                                                                                                                                                                                    | Take over monitors made by hand for Dokploy domains, keeping their history (never ones another tool or you marked as yours: see `KUMA_KEEP_TAGS`). `false`: only tag the bridge's own. Default `true`. |
 | `KUMA_KEEP_TAGS`                                                                                                                                                                                                                | Comma-separated tags that keep a monitor from being taken over. Default `manual`; empty for none.                                                                                                      |
 | `KUMA_PAUSE_STOPPED`                                                                                                                                                                                                            | Pause the monitors the bridge made while their app is stopped in Dokploy, resume them when it runs. Default `true`.                                                                                    |
+| `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ACCESS_EMAILS`                                                                                                                                                     | Turn [Cloudflare Access](#cloudflare-access) on: the token, the account, and the comma-separated addresses that may sign in. Set all three.                                                            |
 | `GITHUB_DEPLOYMENTS`, `GITHUB_CHECKS`                                                                                                                                                                                           | Turn deployments or checks off. Without checks, the bridge uses commit statuses.                                                                                                                       |
 | `PREVIEW_CLEANUP`, `DELETE_PREVIEW_ENVIRONMENTS`                                                                                                                                                                                | Turn cleanup off, or keep the empty environment (if you don't grant Administration).                                                                                                                   |
 | `CHECK_NAME_PRODUCTION`, `CHECK_NAME_PREVIEW`                                                                                                                                                                                   | The check names. Default `Dokploy` and `Dokploy Preview`.                                                                                                                                              |
@@ -127,6 +129,77 @@ keyword: ok                 makes it a keyword monitor that needs this text in t
 - A monitor another tool or you marked as yours is never touched: one with a tag in `KUMA_KEEP_TAGS` (default `manual`), or whose description says another tool manages or made it ("Managed by …", "Created by …"). Tag a monitor `manual` to keep it yours, list your other tools' tags in `KUMA_KEEP_TAGS`, or set `KUMA_ADOPT=false` to keep them all yours.
 - Monitors aren't added to any status page; that's left to you.
 
+### Cloudflare Access
+
+Put a sign-in in front of an app by adding a line to its description in Dokploy. Visitors enter their email address, get a one-time PIN, and stay signed in for a month. It works on Cloudflare's free plan.
+
+#### Setup
+
+You need a domain on Cloudflare whose DNS records are **proxied** (orange cloud) or go to a Cloudflare Tunnel.
+
+1. **Turn on Zero Trust**, if you never have. In the [Cloudflare dashboard](https://dash.cloudflare.com), open _Zero Trust_, choose a team name and the **Free** plan. Cloudflare asks for payment details even for the free plan, and doesn't charge them.
+2. **Copy your account ID.** In the dashboard, press Ctrl+K (⌘K on a Mac), type `Copy account ID` and select it.
+3. **Make an API token.** Open [_My Profile → API Tokens_](https://dash.cloudflare.com/profile/api-tokens), then _Create Token → Create Custom Token_. Add these two permissions, choose your account under _Account Resources_, create the token and copy it (it is shown once):
+
+   | Permission                                                      | Access | Used for                                                                             |
+   | --------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------ |
+   | Account → Access: Apps and Policies                             | Edit   | The applications and policies                                                        |
+   | Account → Access: Organizations, Identity Providers, and Groups | Edit   | Finding the one-time PIN, and switching it on. Read is enough when it is already on. |
+
+4. **Give them to the bridge**, in `.env` (or in the app's _Environment_ if the bridge runs inside Dokploy):
+
+   ```bash
+   CLOUDFLARE_API_TOKEN=your-token
+   CLOUDFLARE_ACCOUNT_ID=your-account-id
+   CLOUDFLARE_ACCESS_EMAILS=you@example.com,teammate@example.com
+   ```
+
+5. **Restart it:** `docker compose up -d` (or redeploy the app in Dokploy). The first log line now lists `Cloudflare Access`.
+6. **Protect an app.** In Dokploy, edit the app's description and add these lines, with a path your app answers without a login as `health:`:
+
+   ```
+   access: protected
+   health: /api/health
+   ```
+
+7. **Check it.** Within a few seconds the log says `app.example.com is behind the Cloudflare sign-in`. Open the app in a private window: Cloudflare asks for your email. From a terminal, the first command shows a redirect to `cloudflareaccess.com`, and the second your app's own answer:
+
+   ```bash
+   curl -sI https://app.example.com | grep -i location
+   curl -s -o /dev/null -w '%{http_code}\n' https://app.example.com/api/health
+   ```
+
+#### Choosing what is protected
+
+The lines are read on every pass, for apps that existed before the bridge too.
+
+Everything behind the sign-in, except some paths:
+
+```
+access: protected
+exempt: /api/public, /webhooks
+```
+
+Everything open, except some paths, which ask for the sign-in:
+
+```
+access: public
+exempt: /admin, /internal
+```
+
+- **The sign-in** is Cloudflare's: an address in `CLOUDFLARE_ACCESS_EMAILS`, a PIN sent to it, and a session of a month.
+- **A path covers everything below it**: `/admin` is also `/admin/users`. The more specific path wins. For a domain that has a path in Dokploy, `exempt:` is relative to it, like `health:`.
+- **What Uptime Kuma checks is never blocked.** The `health:` path, and the path of every monitor Kuma has on the domain, stay open without being listed, even inside a path you protect. If the bridge's own monitor checked another path, it is moved to `health:`. A monitor on the domain's root is the one exception: opening the root would open everything, so give a protected app a `health:` line. Until then its monitor sees the sign-in page, not the app, and the log says so.
+- **Removing the `access:` line** removes the protection after 5 minutes. Emptying the `CLOUDFLARE_*` variables doesn't: what is at Cloudflare stays, so remove the `access:` lines first. A value the bridge can't read (a typo) changes nothing, and is logged.
+- **Only its own.** The bridge makes its own two policies and one Access application per address, all marked `(dokploy-bridge)`, and puts them right every 10 minutes. An address that already has somebody else's Access application is left as it is, and logged.
+
+#### What it doesn't cover
+
+- Compose services in Dokploy. Like the rest of the bridge, this works on applications.
+- Requests that don't pass through Cloudflare. The domain's DNS record must be proxied (or go to a tunnel), and someone who can reach your server directly, such as on your home network, isn't asked to sign in.
+- Preview deployments, which have their own domains and stay public.
+- The first seconds of a new domain, until the next pass. Write the `access:` line before you add the domain.
+
 ### Updating, starting over, security
 
 - **Updating:** `git pull && docker compose up -d --build`. Keep the `/data` volume, so nothing is reported twice.
@@ -136,15 +209,18 @@ keyword: ok                 makes it a keyword monitor that needs this text in t
 
 ### Troubleshooting
 
-| You see                                           | What to do                                                                                 |
-| ------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `cannot reach Dokploy at http://dokploy:3000`     | Run the bridge on `dokploy-network`, or set `DOKPLOY_URL`.                                 |
-| `cannot read the GitHub App private key`          | The API key isn't an owner's or admin's.                                                   |
-| `403 ... Resource not accessible by integration`  | A permission from the table above is missing, or not yet accepted on the installation.     |
-| `not reporting deployment ... no commit`          | A manual deploy or a rollback: there's no commit to put a check on. Nothing to fix.        |
-| `build log not readable` in a check               | Mount `/etc/dokploy/logs` into the container at the same path.                             |
-| `environment kept (no Administration permission)` | Grant Administration, or set `DELETE_PREVIEW_ENVIRONMENTS=false` to keep the environments. |
-| `cannot reach Uptime Kuma`                        | Connect Kuma's container to `dokploy-network`, or fix `KUMA_URL`.                          |
+| You see                                           | What to do                                                                                                         |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `cannot reach Dokploy at http://dokploy:3000`     | Run the bridge on `dokploy-network`, or set `DOKPLOY_URL`.                                                         |
+| `cannot read the GitHub App private key`          | The API key isn't an owner's or admin's.                                                                           |
+| `403 ... Resource not accessible by integration`  | A permission from the table above is missing, or not yet accepted on the installation.                             |
+| `not reporting deployment ... no commit`          | A manual deploy or a rollback: there's no commit to put a check on. Nothing to fix.                                |
+| `build log not readable` in a check               | Mount `/etc/dokploy/logs` into the container at the same path.                                                     |
+| `environment kept (no Administration permission)` | Grant Administration, or set `DELETE_PREVIEW_ENVIRONMENTS=false` to keep the environments.                         |
+| `Cloudflare ... -> 403`                           | The token lacks a permission from [Cloudflare Access](#cloudflare-access), or the account ID is another account's. |
+| `nothing is protected: CLOUDFLARE_API_TOKEN, …`   | An app has an `access:` line, but the bridge has no Cloudflare settings: see [Setup](#setup).                      |
+| An app says `access: protected` but opens freely  | Its DNS record isn't proxied by Cloudflare, or your computer reaches the server directly (home network, VPN).      |
+| `cannot reach Uptime Kuma`                        | Connect Kuma's container to `dokploy-network`, or fix `KUMA_URL`.                                                  |
 
 ## Development
 

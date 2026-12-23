@@ -5,13 +5,14 @@ import fs from "node:fs";
 import { loadConfig } from "./config.mjs";
 import { createLog } from "./log.mjs";
 import { createStore } from "./store.mjs";
-import { createDokploy, createGitHub } from "./clients.mjs";
+import { createCloudflare, createDokploy, createGitHub } from "./clients.mjs";
 import { followUpNewApp } from "./previews.mjs";
 import { applyNewAppSettings, newAppState } from "./newapps.mjs";
 import { syncApp } from "./sync.mjs";
 import { isIgnored } from "./util.mjs";
 import { hasNewAppSettings } from "./newapps.mjs";
 import { hasDomainSettings, syncDomains } from "./domains.mjs";
+import { syncAccess } from "./access.mjs";
 import { createKuma } from "./kuma.mjs";
 import { OUTAGE_SETTLE_MS, settleForOutage } from "./reporting.mjs";
 
@@ -25,6 +26,7 @@ export function createContext(cfg, overrides = {}) {
   const dk = overrides.dk || createDokploy({ cfg, log });
   const gh = overrides.gh || createGitHub({ cfg, log, dk });
   const kuma = overrides.kuma || (cfg.kuma.url ? createKuma({ cfg, log }) : null);
+  const cf = overrides.cf || (cfg.access.token ? createCloudflare({ cfg, log }) : null);
   const now = overrides.now || Date.now;
   return {
     cfg,
@@ -33,6 +35,7 @@ export function createContext(cfg, overrides = {}) {
     dk,
     gh,
     kuma,
+    cf,
     now,
     flags: { checksUnavailable: false },
     swept: new Set(),
@@ -119,6 +122,12 @@ export async function tick(ctx) {
       log.info(`[${brief.name}] ${e.message}`);
     }
   }
+  // Before the monitors: a health path is open by the time a new monitor checks it.
+  try {
+    await syncAccess(ctx, fetched, new Set(byId.keys()));
+  } catch (e) {
+    log.info(`Cloudflare Access: ${e.message}`);
+  }
   try {
     await syncDomains(ctx, fetched, new Set(byId.keys()));
   } catch (e) {
@@ -156,6 +165,7 @@ async function main() {
     cfg.previewCleanup && "preview cleanup",
     hasDomainSettings(cfg) && "new-domain settings",
     cfg.kuma.url && "uptime monitors",
+    cfg.access.token && "Cloudflare Access",
     cfg.dryRun && "DRY RUN",
   ]
     .filter(Boolean)

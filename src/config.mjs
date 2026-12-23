@@ -89,6 +89,12 @@ export function loadConfig(env = process.env) {
         t.toLowerCase(),
       ),
     },
+    // Cloudflare Access in front of domains whose app says so (off unless the token is set)
+    access: {
+      token: str(env.CLOUDFLARE_API_TOKEN, "").trim(),
+      account: str(env.CLOUDFLARE_ACCOUNT_ID, "").trim(),
+      emails: list(env.CLOUDFLARE_ACCESS_EMAILS).map((e) => e.toLowerCase()),
+    },
     // Names shown on GitHub
     checkNameProduction: str(env.CHECK_NAME_PRODUCTION, "Dokploy"),
     checkNamePreview: str(env.CHECK_NAME_PREVIEW, "Dokploy Preview"),
@@ -167,6 +173,18 @@ export function loadConfig(env = process.env) {
     errors.push(
       `KUMA_MONITOR_ACCEPTED_STATUS must be status codes or ranges like 200-299, got "${env.KUMA_MONITOR_ACCEPTED_STATUS}"`,
     );
+  const { token, account, emails } = cfg.access;
+  if ((token || account || emails.length) && !(token && account && emails.length))
+    errors.push(
+      "CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_ACCESS_EMAILS go together: set all three, or none",
+    );
+  if (account && !/^[0-9a-f]{32}$/i.test(account))
+    errors.push(
+      `CLOUDFLARE_ACCOUNT_ID must be the account's 32-character ID, got "${env.CLOUDFLARE_ACCOUNT_ID}"`,
+    );
+  for (const e of emails)
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e))
+      errors.push(`CLOUDFLARE_ACCESS_EMAILS must be email addresses, got "${e}"`);
   if (cfg.checkNameProduction === cfg.checkNamePreview)
     errors.push("CHECK_NAME_PRODUCTION and CHECK_NAME_PREVIEW must differ");
   return { cfg, errors };

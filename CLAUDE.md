@@ -4,27 +4,30 @@ A companion container for a self-hosted Dokploy: GitHub checks and Deployments f
 
 ## Layout
 
-| Path                                  | What                                                                          |
-| ------------------------------------- | ----------------------------------------------------------------------------- |
-| `src/index.mjs`                       | `createContext()`, `tick()`, `main()`                                         |
-| `src/config.mjs`                      | Environment → `cfg` with validation; `loadConfig(env)` is pure                |
-| `src/store.mjs`, `src/log.mjs`        | `state.json` (atomic writes), the logger (`log.once`)                         |
-| `src/clients.mjs`, `src/kuma.mjs`     | `dk()` (Dokploy), `gh()` (GitHub as Dokploy's App), the Kuma Socket.IO client |
-| `src/reporting.mjs`, `src/sync.mjs`   | Deployments and checks, in-progress checks; one app's pass                    |
-| `src/cleanup.mjs`                     | Closed pull requests' deployments and environments                            |
-| `src/newapps.mjs`, `src/previews.mjs` | `NEW_APP_*` settings; preview port and env for new apps                       |
-| `src/domains.mjs`                     | `NEW_DOMAIN_*` settings and monitors                                          |
-| `src/util.mjs`                        | Pure helpers                                                                  |
-| `tests/`                              | `unit/`, `e2e/`, `image.test.sh`, `ci.toml`; helpers in `support/`            |
-| `dev/compose.yml`                     | A local Uptime Kuma 1.23                                                      |
+| Path                                  | What                                                                                                      |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `src/index.mjs`                       | `createContext()`, `tick()`, `main()`                                                                     |
+| `src/config.mjs`                      | Environment → `cfg` with validation; `loadConfig(env)` is pure                                            |
+| `src/store.mjs`, `src/log.mjs`        | `state.json` (atomic writes), the logger (`log.once`)                                                     |
+| `src/clients.mjs`, `src/kuma.mjs`     | `dk()` (Dokploy), `gh()` (GitHub as Dokploy's App), `cf()` (Cloudflare Access), the Kuma Socket.IO client |
+| `src/reporting.mjs`, `src/sync.mjs`   | Deployments and checks, in-progress checks; one app's pass                                                |
+| `src/cleanup.mjs`                     | Closed pull requests' deployments and environments                                                        |
+| `src/newapps.mjs`, `src/previews.mjs` | `NEW_APP_*` settings; preview port and env for new apps                                                   |
+| `src/domains.mjs`                     | `NEW_DOMAIN_*` settings and monitors                                                                      |
+| `src/access.mjs`                      | Cloudflare Access in front of domains (`access:`, `exempt:`)                                              |
+| `src/util.mjs`                        | Pure helpers                                                                                              |
+| `tests/`                              | `unit/`, `e2e/`, `image.test.sh`, `ci.toml`; helpers in `support/`                                        |
+| `dev/compose.yml`                     | A local Uptime Kuma 1.23                                                                                  |
 
 ## Rules
 
 - **Never surprise the owner.** What existed before the bridge (apps, deployments, domains, monitors made by hand) is recorded and left alone. A setting is added in `src/config.mjs`, `.env.example` and the README's table.
 - **No runtime dependencies.** `src/` imports only `node:` modules; Prettier and ESLint are dev dependencies, and the image holds `package.json` and `src/` only.
-- **Every write respects `DRY_RUN`**: go through `dk()`, `gh()` or `kuma.call()`, never a raw `fetch`.
+- **Every write respects `DRY_RUN`**: go through `dk()`, `gh()`, `cf()` or `kuma.call()`, never a raw `fetch`.
 - **A check must always end.** Whatever starts an `in_progress` check must leave a path to complete it: `report()`, `settleStale()` after `PENDING_TIMEOUT_MS`, or `settleForOutage()` after `OUTAGE_SETTLE_MS` of Dokploy not answering.
 - **Write down what you make on GitHub as soon as it has an id**, before the next call: a pass can fail or be stopped at any step, and the next one must carry on, never make it twice. The clients never repeat a `POST`.
+- **A path Uptime Kuma checks is never behind the sign-in**, not even between two calls: it is opened before the sign-in goes up around it, and closed after it goes away.
+- **At Cloudflare, only what carries the `(dokploy-bridge)` mark is changed or removed.** Other tools keep their own applications and policies in the same account.
 - **Nothing is removed on one answer.** Something missing from Dokploy's answers is acted on only after `GONE_GRACE_MS` and two passes (`goneAt`); Dokploy can answer with less for a moment.
 - **An error in one app never stops the others**, and a failed tick is logged and retried. A 403 switches checks off only when it is a missing permission (`e.permission`), never a rate limit (`e.rateLimited`).
 - **The state's shape is a compatibility promise** to running installs: add fields to `state.json`, never rename or repurpose them. Document a new one in ARCHITECTURE.md's State table.
@@ -32,7 +35,7 @@ A companion container for a self-hosted Dokploy: GitHub checks and Deployments f
 - **Feature code never imports the clients**; it takes them from the context, which is how tests swap in fakes.
 - Branch on `HttpError.status`, never on message text.
 - Logging: `log.info` for what the owner should see, `log.debug` for detail, `log.once` for permission and configuration warnings.
-- Tests use `node:test`. Never call real Dokploy, GitHub or Kuma from a test.
+- Tests use `node:test`. Never call real Dokploy, GitHub, Cloudflare or Kuma from a test.
 - Update ARCHITECTURE.md in the same pull request as a change to how something works.
 
 ## Outside programs

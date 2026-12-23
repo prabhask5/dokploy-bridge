@@ -23,6 +23,7 @@ This document explains every part at the level of real function names. The rules
 - [Cleaning up closed pull requests](#cleaning-up-closed-pull-requests)
 - [New apps](#new-apps)
 - [Domains and uptime monitors](#domains-and-uptime-monitors)
+- [Cloudflare Access](#cloudflare-access)
 - [The Uptime Kuma client](#the-uptime-kuma-client)
 - [Security](#security)
 - [Outside programs and their quirks](#outside-programs-and-their-quirks)
@@ -80,6 +81,7 @@ This document explains every part at the level of real function names. The rules
 | `src/newapps.mjs`     | `NEW_APP_*` settings, once                                                                 |
 | `src/previews.mjs`    | Preview port and preview environment variables for new apps                                |
 | `src/domains.mjs`     | `NEW_DOMAIN_*` settings and Kuma monitors for new domains                                  |
+| `src/access.mjs`      | Cloudflare Access in front of domains (`access:`, `exempt:`)                               |
 | `src/healthcheck.mjs` | The container's `HEALTHCHECK`                                                              |
 
 ## The main loop
@@ -111,7 +113,7 @@ Every function receives one object instead of importing clients:
 
    Each app runs inside its own `try`. An error is logged with the app's name and the loop moves on, so one broken app (a deleted repository, a revoked installation) never stops the others.
 
-3. **Domains.** `syncDomains()` gets the apps read in step 2 and the ids of every listed app, so it can tell a domain that was removed from one that merely belongs to an app that failed to load this tick.
+3. **Access, then domains.** `syncAccess()` and `syncDomains()` get the apps read in step 2 and the ids of every listed app, so they can tell a domain that was removed from one that merely belongs to an app that failed to load this tick.
 4. **Finish.** On the first tick, set `baselined` and log how many apps were left alone. Save the state, and write the current time to the heartbeat file.
 
 The heartbeat is written only at the end of a tick that got through step 1, which is what makes the health check meaningful (see [Infrastructure](#infrastructure-and-deployment)).
@@ -149,19 +151,25 @@ A file that can't be read (not JSON, or JSON that isn't an object), as a power c
 | `domainsBaselined`              | bool                                                                                                                                      | Set on the first tick with a domain feature on.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `domains[domainId]`             | `{ appId, host, origin, filled?, fillTries?, monitor?, monitorId?, created?, name?, paused?, tagged?, adopted?, adoptChecked?, goneAt? }` | Application domains. `origin: "existing"` domains keep their settings and get no new monitor. `created` is true for monitors the bridge looks after (made, or taken over), and only those are ever deleted or paused; `paused` is true while the bridge has paused it, or since it took it over paused; on an `adopted` record, a missing `paused` (taken over by 0.5.0) is read from Kuma once. `tagged`: the `dokploy-bridge` tag pass has run for it. `adopted`: a monitor made by hand that the bridge took over. `adoptChecked`: the domain's monitors were looked at for taking over (once, while `KUMA_ADOPT` is on). `goneAt`: when Dokploy first answered without the domain (cleared if it comes back). |
 
+`access` is `{ onlyMe, open, apps, monitored }`: the ids of the two Access policies; `apps[address]` = `{ id, role, appId, domainId, goneAt? }`, the Access application of each address (`role` is `sign-in` or `open`; `goneAt` as for domains); and `monitored[domainId]`, the addresses Kuma's monitors checked when last asked.
+
 Two things are deliberately not in the state: GitHub installation tokens (re-minted after a restart) and what the bridge learned about permissions (it learns again, and says so again, which is what an owner who just granted a permission wants).
 
 ## The HTTP clients
 
-Both clients live in `src/clients.mjs`, are created with an injectable `fetchImpl` (and `sleep`, and for GitHub `now`), time out every request after 30 seconds (`AbortSignal.timeout`), send a descriptive `User-Agent`, and throw an `HttpError` carrying `.status`. Feature code branches on `.status` and the flags below, never on message text. An answer that should be JSON and isn't (a proxy's error page) is an error that says so.
+The clients for Dokploy, GitHub and Cloudflare live in `src/clients.mjs`, are created with an injectable `fetchImpl` (and `sleep`, and for GitHub `now`), time out every request after 30 seconds (`AbortSignal.timeout`), send a descriptive `User-Agent`, and throw an `HttpError` carrying `.status`. Feature code branches on `.status` and the flags below, never on message text. An answer that should be JSON and isn't (a proxy's error page) is an error that says so.
 
 **Retries.** A request that got no answer, or a 502, 503 or 504, is sent again twice more, after 1 and 3 seconds, if its method changes nothing when repeated: `GET`, `PUT`, `PATCH`, `DELETE` (and asking GitHub for an installation token). A `POST` is never repeated by the client: one that creates something may have created it before the connection broke. The feature code records each thing it creates as soon as it has the id, so the next pass carries on instead.
 
-**Dry run.** Both clients check `cfg.dryRun` for anything that isn't a `GET`: the request is logged instead of sent. `dk()` returns `null`, and `gh()` returns `{ id: -1 }`, `{ id: -2 }`, … (or `null` for a `DELETE`), so the feature code runs its whole path, including recording ids in the state. That is why a dry run needs a throwaway data directory.
+**Dry run.** They all check `cfg.dryRun` for anything that isn't a `GET`: the request is logged instead of sent. `dk()` returns `null`, and `gh()` returns `{ id: -1 }`, `{ id: -2 }`, … (or `null` for a `DELETE`), so the feature code runs its whole path, including recording ids in the state. That is why a dry run needs a throwaway data directory.
 
 ### `dk(method, path, body)`: Dokploy
 
 Calls `<DOKPLOY_URL>/api/<path>` with the `x-api-key` header. A non-JSON answer adds "is DOKPLOY_URL Dokploy's own address?". A network failure becomes an error that says to put the bridge on Dokploy's Docker network (the cause in almost every first install); a 401 or 403 adds "is DOKPLOY_API_KEY valid?".
+
+### `cf(method, path, body)`: Cloudflare Access
+
+Calls `https://api.cloudflare.com/client/v4/accounts/<account>/access/<path>` with the API token and returns the answer's `result`. A `GET` is always a list and comes whole, page after page. A 401 or 403 points to the README's permissions. In a dry run a write returns `{ id: "dry-run-1" }`, … (`null` for a `DELETE`).
 
 ### `gh(githubId, method, path, body)`: GitHub as Dokploy's App
 
@@ -286,6 +294,33 @@ Never taken over (`claimedBy()`, which assumes no particular tool): a monitor wi
 
 Kuma is connected only when a tick has monitor work, and closed at the end of it.
 
+## Cloudflare Access
+
+`syncAccess()` (`src/access.mjs`) runs on every tick, before `syncDomains()`, so a health path is open by the time a new monitor checks it. It needs the three `CLOUDFLARE_*` settings; without them an `access:` line only gets a warning. It applies to every app the bridge reads, baseline or not: the line in the description is the owner asking.
+
+**What is asked for.** `accessMarkers()` reads `access:` and `exempt:`, and `planDomain()` turns them into a map from address (`host` or `host/path`) to `sign-in` or `open`:
+
+| Description                     | The domain | Each `exempt:` path | Paths Uptime Kuma checks               |
+| ------------------------------- | ---------- | ------------------- | -------------------------------------- |
+| `access: protected`             | sign-in    | open                | open                                   |
+| `access: public` with `exempt:` | nothing    | sign-in             | open, when they are inside such a path |
+
+Access lets the most specific path decide and covers everything below a path, so an open address inside a protected one is a hole of exactly that path. A trailing `/*` is dropped, because Cloudflare's `/api/*` leaves out `/api` itself.
+
+**At Cloudflare** there are two reusable policies, `Only me (dokploy-bridge)` (allow, `CLOUDFLARE_ACCESS_EMAILS`, 720 h) and `Public path (dokploy-bridge)` (bypass, everyone), and one self-hosted application per address. A sign-in application allows only the one-time PIN and goes straight to it. One application per address means an address that changes sides is changed in place by one `PUT`, with no moment in between and no two applications on one address.
+
+**The paths Kuma checks** are `health:` and the path of every monitor on the domain, whoever made it, read from Kuma by `readMonitors()` and kept in `access.monitored` for passes when Kuma doesn't answer. They are never blocked:
+
+- Open addresses are made before the sign-in around them, and removed after it. If one can't be made, a sign-in that isn't there yet waits for the next attempt.
+- The bridge's own monitor follows `health:` (`followHealth()`), since the line may have been added after the monitor was made.
+- A monitor on a domain's own root can't be exempt, because that would open the whole domain. Kuma follows the redirect to the sign-in page and calls it up, so the log asks for a `health:` line.
+
+**When it talks to Cloudflare.** When what is asked for changed, every `RESYNC_MS` (10 minutes) to put right what was changed there, and `RETRY_MS` (1 minute) after a failure. Otherwise a tick costs no request. What it learned is in `flags.access`, so a restart compares everything once.
+
+**Whose is it.** An application is the bridge's by its recorded id, or by its exact name and address, which is how a lost state file finds everything again. Anything else on a wanted address is logged once and left alone.
+
+**Removal** (`markLeaving()`). An address goes at once when the app's `access:` line still says something valid that no longer needs it. When the line, the domain or the app is missing, it goes only after `GONE_GRACE_MS`, since removing it opens what was protected. An app that failed to load, is ignored, or has an unreadable `access:` keeps everything. The two policies stay.
+
 ## The Uptime Kuma client
 
 Kuma 1.x has no REST API for monitors. Its web page does everything over Socket.IO, so `createKuma()` (`src/kuma.mjs`) speaks just enough of that protocol, Engine.IO v4 frames over Node's built-in `WebSocket`, to need no library:
@@ -309,6 +344,7 @@ In a dry run, `add`, `editMonitor`, `pauseMonitor`, `resumeMonitor`, `deleteMoni
 - **Least surprise on GitHub.** The bridge uses only the permissions in the README table, and works with less: no Checks means commit statuses, no Administration means empty environments stay.
 - **Secrets never reach GitHub unmasked.** Check output is public on public repositories, and build logs print environment variables more often than anyone intends. Everything taken from a log goes through `stripAnsi()` and `maskSecrets()`. `secretValues()` takes every `KEY=value` line of the app's environment, preview environment and build arguments, strips `export` and quotes, keeps values of 6 characters or more (shorter ones would mask ordinary words), and sorts them longest first, so a secret that contains another is masked whole. `LOG_TAIL_LINES_*=0` turns log tails off for builds that print other secrets.
 - **Nothing destructive by default to what the owner made.** Existing apps, domains and deployments are recorded and left alone; only monitors the bridge made or took over, and preview environments it can tell are its own, are deleted, and monitor deletions are capped per tick. Monitors with a tag in `KUMA_KEEP_TAGS`, or described as another tool's, are never touched, and `KUMA_ADOPT=false` leaves every hand-made monitor alone.
+- **The sign-in fails closed.** A typo, a failed read or a missing line for less than five minutes never takes a protection away. The Cloudflare token can only manage Access, in one account.
 - **The image** holds `package.json` and `src/` only, with no dependencies to audit. It runs as root only to read Dokploy's root-owned build logs.
 
 ## Outside programs and their quirks
@@ -327,6 +363,8 @@ Every quirk below is something the code depends on. Re-check it when the program
 **GitHub**: app JWTs may live at most 10 minutes; installation tokens 60. A deployment must be `inactive` before it can be deleted. Deleting an environment needs Administration: write.
 
 **Uptime Kuma 1.23**: no REST API for monitors; deleting a monitor removes it from status pages (a foreign-key cascade), so the bridge never edits status pages (`saveStatusPage` replaces every group on a page, too risky to do unattended); `editMonitor` saves every field it is sent, so a change starts from `getMonitor`'s whole monitor, and it leaves tags alone (they have their own events); a user with 2FA can't sign in unattended.
+
+**Cloudflare Access**: a token without a permission gets an empty list, not an error, so an empty list is never taken as "gone": removals go by id, and making something without the permission fails with a 403. `PUT` replaces the whole application. A path can't have a query string or a port.
 
 ### Endpoints used
 
@@ -348,6 +386,12 @@ Every quirk below is something the code depends on. Re-check it when the program
 | `GET /repos/{r}/commits/{branch}`, `GET /repos/{r}/pulls/{n}` | The commit being built                | Contents, Pull requests: read |
 | `DELETE /repos/{r}/environments/{name}`                       | Removing an empty preview environment | Administration: write         |
 | `GET /repos/{r}/contents/{path}`                              | The Dockerfile's `EXPOSE` port        | Contents: read                |
+
+| Cloudflare (below `/accounts/{id}/access`) | For                                       | Permission                                                           |
+| ------------------------------------------ | ----------------------------------------- | -------------------------------------------------------------------- |
+| `GET/POST/PUT policies`                    | The two policies                          | Access: Apps and Policies: edit                                      |
+| `GET/POST/PUT/DELETE apps`                 | One application per address               | Access: Apps and Policies: edit                                      |
+| `GET/POST identity_providers`              | Finding the one-time PIN, switching it on | Access: Organizations, Identity Providers, and Groups: read, or edit |
 
 | Uptime Kuma (Socket.IO events)                                   | For                                   |
 | ---------------------------------------------------------------- | ------------------------------------- |

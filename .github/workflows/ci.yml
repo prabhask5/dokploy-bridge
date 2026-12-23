@@ -15,8 +15,13 @@ on:
       mode:
         description: What to run
         type: choice
-        options: [main, nightly]
+        options: [main, nightly, release]
         default: main
+      release:
+        description: "In mode release: what to release"
+        type: choice
+        options: [minor, patch, major, pre]
+        default: minor
 
 concurrency:
   group: ci-${{ github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || 'run' }}
@@ -39,3 +44,4 @@ jobs:
     secrets: inherit
     with:
       mode: ${{ inputs.mode || 'auto' }}
+      release: ${{ inputs.mode == 'release' && inputs.release || '' }}

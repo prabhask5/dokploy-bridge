@@ -198,10 +198,20 @@ export async function syncDomains(ctx, apps, listed) {
   if (!kuma) return;
   let tagId;
   const tag = async () => (tagId ??= await bridgeTag(ctx, kuma));
+  // Failed work is tried again on every pass; the same failure is logged once, until it changes
+  // or clears.
+  const failures = (ctx.flags.kumaFailures ||= new Map());
+  const failed = (key, message) => {
+    if (failures.get(key) === message) log.debug(message);
+    else log.info(message);
+    failures.set(key, message);
+  };
   try {
     await kuma.connect();
+    failures.delete("connect");
     for (const w of kumaWork) {
       const label = w.a ? `[${w.a.name}] ` : "";
+      const key = `${w.kind} ${w.rec.host}`;
       try {
         if (w.kind === "create") await createMonitor(ctx, kuma, w.a, w.d, w.rec, tag);
         else if (w.kind === "adopt") await adoptExisting(ctx, kuma, w.a, w.d, w.rec, tag);
@@ -221,12 +231,13 @@ export async function syncDomains(ctx, apps, listed) {
           if (w.id) delete state.domains[w.id];
         }
         store.save();
+        failures.delete(key);
       } catch (e) {
-        log.info(`${label}${w.rec.host}: ${e.message}`);
+        failed(key, `${label}${w.rec.host}: ${e.message}`);
       }
     }
   } catch (e) {
-    log.info(`uptime monitors: ${e.message}`);
+    failed("connect", `uptime monitors: ${e.message}`);
   } finally {
     kuma.close();
   }

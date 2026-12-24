@@ -1,6 +1,6 @@
-// A minimal Uptime Kuma client. Kuma (1.x) has no REST API for monitors or status pages; its own
-// UI does everything over Socket.IO, so this speaks just enough of that protocol (Engine.IO v4
-// frames over a WebSocket) to log in, add, change, tag, pause and delete monitors.
+// A minimal Uptime Kuma client, for 1.23 and 2.x. Kuma has no REST API for monitors or status
+// pages; its own UI does everything over Socket.IO, so this speaks just enough of that protocol
+// (Engine.IO v4 frames over a WebSocket) to log in, add, change, tag, pause and delete monitors.
 //
 // Frames: "0{…}" open, "40" connect, "2"/"3" ping/pong, "42[event, …]" event,
 // "42<id>[event, …]" event expecting an ack, "43<id>[result]" the ack.
@@ -36,17 +36,22 @@ export function createKuma({ cfg, log, WebSocketImpl = globalThis.WebSocket }) {
   const onEvent = (name, payload) => {
     events.set(name, payload);
     for (const w of waiters.splice(0)) {
-      if (w.name === name) w.resolve(payload);
+      if (w.name === name && w.wanted(payload)) w.resolve(payload);
       else waiters.push(w);
     }
   };
-  const waitFor = (name, ms = 10000) =>
-    events.has(name)
+  const waitFor = (name, wanted = () => true, ms = 10000) =>
+    events.has(name) && wanted(events.get(name))
       ? Promise.resolve(events.get(name))
       : new Promise((resolve, reject) => {
           const t = setTimeout(() => reject(new Error(`Kuma did not send ${name}`)), ms);
-          waiters.push({ name, resolve: (v) => (clearTimeout(t), resolve(v)) });
+          waiters.push({ name, wanted, resolve: (v) => (clearTimeout(t), resolve(v)) });
         });
+
+  // Kuma tells its version in the `info` it sends after the login.
+  const major = () => parseInt(events.get("info")?.version, 10);
+  // Kuma 2 refuses a new monitor without `conditions`; 1.23 refuses one with it.
+  const forVersion = (monitor) => (major() >= 2 ? { conditions: [], ...monitor } : monitor);
 
   function onMessage(sock, raw) {
     const data = String(raw);
@@ -92,6 +97,7 @@ export function createKuma({ cfg, log, WebSocketImpl = globalThis.WebSocket }) {
   }
 
   async function call(event, ...args) {
+    if (event === "add") args[0] = forVersion(args[0]);
     const res = await emit(event, ...args);
     if (res && res.ok === false) throw new Error(`Kuma ${event}: ${res.msg || "failed"}`);
     return res;
@@ -114,6 +120,9 @@ export function createKuma({ cfg, log, WebSocketImpl = globalThis.WebSocket }) {
         sock.onerror = () => reject(new Error(`cannot reach Uptime Kuma at ${base}`));
         waitFor("_connected").then(resolve, reject);
       });
+      // Kuma 2 listens for the login only once it has sent its first `info`, for which it may have
+      // to read its database; a login sent before that is lost, without an answer.
+      await waitFor("info");
       const res = await emit("login", {
         username: cfg.kuma.username,
         password: cfg.kuma.password,
@@ -121,7 +130,11 @@ export function createKuma({ cfg, log, WebSocketImpl = globalThis.WebSocket }) {
       });
       if (res?.tokenRequired) throw new Error("the Kuma user has 2FA on: use a user without 2FA");
       if (!res?.ok) throw new Error(`Kuma login failed: ${res?.msg || "unknown error"}`);
-      await Promise.all([waitFor("monitorList"), waitFor("notificationList")]);
+      await Promise.all([
+        waitFor("monitorList"),
+        waitFor("notificationList"),
+        waitFor("info", (info) => Boolean(info?.version)),
+      ]);
     } catch (e) {
       close();
       throw e;

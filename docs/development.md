@@ -50,7 +50,7 @@ DRY_RUN=true ONCE=true LOG_LEVEL=debug pnpm start
 
 ## A local Uptime Kuma
 
-For work on monitors, [`dev/compose.yml`](../dev/compose.yml) runs Uptime Kuma 1.23, the version the bridge speaks:
+For work on monitors, [`dev/compose.yml`](../dev/compose.yml) runs Uptime Kuma 2. The bridge speaks 1.23 too: set `KUMA_VERSION=1.23.17` to try that one.
 
 ```bash
 docker compose -f dev/compose.yml up -d

@@ -7,7 +7,15 @@ const cfgWith = (env = {}) =>
   testConfig({ KUMA_URL: "http://kuma:3001", KUMA_USERNAME: "u", KUMA_PASSWORD: "p", ...env });
 
 // Plays an Uptime Kuma server speaking Socket.IO (Engine.IO v4) frames.
-function fakeServer({ login = { ok: true }, answers = {} } = {}) {
+// Like Kuma 2, it hears a login only once it has sent its first `info`, `infoDelay` ms after the
+// connect, and tells its version only after the login.
+function fakeServer({
+  login = { ok: true },
+  answers = {},
+  version = "2.5.13",
+  infoDelay = 0,
+} = {}) {
+  let listening = false;
   const seen = { url: null, sent: [], events: [] };
   class FakeWS {
     constructor(url) {
@@ -20,14 +28,22 @@ function fakeServer({ login = { ok: true }, answers = {} } = {}) {
     }
     send(frame) {
       seen.sent.push(frame);
-      if (frame === "40") return this.push('40{"sid":"y"}');
+      if (frame === "40") {
+        this.push('40{"sid":"y"}');
+        setTimeout(() => {
+          this.push('42["info",{"primaryBaseURL":null}]');
+          listening = true;
+        }, infoDelay);
+        return;
+      }
       const m = /^42(\d+)(\[.*)$/s.exec(frame);
-      if (!m) return;
+      if (!m || !listening) return;
       const [event, ...args] = JSON.parse(m[2]);
       seen.events.push([event, ...args]);
       const reply = event === "login" ? login : (answers[event] ?? { ok: true });
       this.push(`43${m[1]}${JSON.stringify([reply])}`);
       if (event === "login" && login.ok) {
+        this.push(`42${JSON.stringify(["info", { version }])}`);
         this.push('42["monitorList",{"7":{"id":7,"name":"Site","url":"https://a.example.com"}}]');
         this.push('42["notificationList",[{"id":1,"name":"Email","isDefault":true}]]');
       }
@@ -66,6 +82,28 @@ test("calls wait for their ack and fail on ok: false", async () => {
   await kuma.connect();
   assert.equal((await kuma.call("add", { name: "x" })).monitorID, 42);
   await assert.rejects(kuma.call("deleteMonitor", 1), /deleteMonitor: nope/);
+});
+
+test("the login waits until Kuma 2 is listening for it", async () => {
+  const { FakeWS, seen } = fakeServer({ infoDelay: 30 });
+  const kuma = createKuma({ cfg: cfgWith(), log: recordingLog(), WebSocketImpl: FakeWS });
+  await kuma.connect();
+  assert.equal(seen.sent.filter((f) => f.includes('"login"')).length, 1);
+  assert.equal(seen.events[0][0], "login");
+});
+
+test("a new monitor has conditions for Kuma 2, and none for 1.23, which has no such column", async () => {
+  for (const [version, conditions] of [
+    ["2.5.13", []],
+    ["2.0.0-beta.4", []],
+    ["1.23.17", undefined],
+  ]) {
+    const { FakeWS, seen } = fakeServer({ version });
+    const kuma = createKuma({ cfg: cfgWith(), log: recordingLog(), WebSocketImpl: FakeWS });
+    await kuma.connect();
+    await kuma.call("add", { name: "x" });
+    assert.deepEqual(seen.events.at(-1)[1].conditions, conditions, version);
+  }
 });
 
 test("a bad login or 2FA is an error that names the fix", async () => {

@@ -17,7 +17,7 @@ A companion container for a self-hosted Dokploy: GitHub checks and Deployments f
 | `src/access.mjs`                      | Cloudflare Access in front of domains (`access:`, `exempt:`)                                              |
 | `src/util.mjs`                        | Pure helpers                                                                                              |
 | `tests/`                              | `unit/`, `e2e/`, `image.toml` (what the image must do); helpers in `support/`                             |
-| `dev/compose.yml`                     | A local Uptime Kuma 1.23                                                                                  |
+| `dev/compose.yml`                     | A local Uptime Kuma 2                                                                                     |
 
 ## Rules
 
@@ -44,7 +44,7 @@ ARCHITECTURE.md ("Outside programs and their quirks") lists every quirk the code
 
 - **Dokploy** (no stable API): apps are listed under `project.applications` or `project.environments[].applications`; the commit is only in a deployment's description (`Hash:` or `Commit:`); some versions record a deployment only when its build ends; `domain.update` needs the whole domain.
 - **GitHub**: app JWTs live at most 10 minutes; a deployment must be `inactive` before it can be deleted; deleting an environment needs Administration: write.
-- **Uptime Kuma 1.23**: no REST API (Socket.IO events, as its UI sends them); deleting a monitor removes it from status pages; users with 2FA can't sign in unattended.
+- **Uptime Kuma 1.23 and 2.x**: no REST API (Socket.IO events, as its UI sends them); a new monitor needs `conditions` on 2.x and must not have it on 1.23; a login sent before the first `info` is lost on 2.x; deleting a monitor removes it from status pages; users with 2FA can't sign in unattended.
 - Node ≥ 22.18 (built-in `fetch`, `WebSocket`), `node:24-alpine` in the image.
 
 ## Deploying

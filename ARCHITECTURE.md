@@ -64,7 +64,7 @@ This document explains every part at the level of real function names. The rules
 - **GitHub**: where deployments and checks appear. The bridge signs in as the GitHub App Dokploy created when GitHub was connected.
 - **Uptime Kuma** (optional): the bridge creates, pauses, resumes and deletes monitors through the same Socket.IO events Kuma's web page uses.
 
-**Tech stack:** Node.js ≥ 22.18 (built-in `fetch`, `WebSocket`, `crypto`, `node:test`), no runtime dependencies, Prettier and ESLint as dev tools, the `node:24-alpine` image. Targets Dokploy's current API (both the older and newer project shapes) and Uptime Kuma 1.23.
+**Tech stack:** Node.js ≥ 22.18 (built-in `fetch`, `WebSocket`, `crypto`, `node:test`), no runtime dependencies, Prettier and ESLint as dev tools, the `node:24-alpine` image. Targets Dokploy's current API (both the older and newer project shapes) and Uptime Kuma 1.23 and 2.x.
 
 | Module                | Responsibility                                                                             |
 | --------------------- | ------------------------------------------------------------------------------------------ |
@@ -292,7 +292,7 @@ Never taken over (`claimedBy()`, which assumes no particular tool): a monitor wi
 
 **Removal.** A domain is gone when its app was read this tick without it, or its app no longer exists in Dokploy at all, and it has been so on two passes at least `GONE_GRACE_MS` (5 minutes) apart (`goneAt`, cleared if it comes back). Apps that failed to load or are ignored keep their records, and the grace period covers a Dokploy that answers with fewer apps for a moment while it restarts, so a hiccup can't delete monitors. Monitors the bridge looks after (`created`, including those it took over) are deleted, and the record removed. If more than `KUMA_MAX_DELETES_PER_TICK` (default 3) would be deleted at once, nothing is deleted and it says so once: a mass deletion is far more likely to be a bug or a misread API answer than an owner deleting four apps in ten seconds.
 
-Kuma is connected only when a tick has monitor work, and closed at the end of it.
+Kuma is connected only when a tick has monitor work, and closed at the end of it. Work that fails is tried again on every pass; the same failure is logged once (`flags.kumaFailures`), and again when it changes or comes back.
 
 ## Cloudflare Access
 
@@ -323,7 +323,7 @@ Access lets the most specific path decide and covers everything below a path, so
 
 ## The Uptime Kuma client
 
-Kuma 1.x has no REST API for monitors. Its web page does everything over Socket.IO, so `createKuma()` (`src/kuma.mjs`) speaks just enough of that protocol, Engine.IO v4 frames over Node's built-in `WebSocket`, to need no library:
+Kuma has no REST API for monitors. Its web page does everything over Socket.IO, so `createKuma()` (`src/kuma.mjs`) speaks just enough of that protocol, Engine.IO v4 frames over Node's built-in `WebSocket`, to need no library:
 
 | Frame              | Meaning                                                     |
 | ------------------ | ----------------------------------------------------------- |
@@ -334,7 +334,7 @@ Kuma 1.x has no REST API for monitors. Its web page does everything over Socket.
 | `42<id>[event, …]` | an event from the client that expects an acknowledgement    |
 | `43<id>[result]`   | the acknowledgement                                         |
 
-`connect()` opens `ws(s)://<KUMA_URL>/socket.io/?EIO=4&transport=websocket`, waits for the connect frame, emits `login`, and then waits for the `monitorList` and `notificationList` events Kuma pushes after a login. Every pushed event's latest payload is kept, and `waitFor(name)` resolves on it with a 10-second timeout. `call(event, …)` sends with a fresh id, waits up to 20 seconds for the acknowledgement, and turns `{ ok: false, msg }` into an error. If the socket closes, every waiting call is resolved with `ok: false`, so nothing hangs. A user with two-factor authentication gets `tokenRequired`, and the error says to use a user without it.
+`connect()` opens `ws(s)://<KUMA_URL>/socket.io/?EIO=4&transport=websocket`, waits for the connect frame and Kuma's first `info` event, emits `login`, and then waits for the `monitorList` and `notificationList` events Kuma pushes after a login, and for the `info` that carries its version. The first `info` matters: Kuma 2 starts listening for `login` only after sending it, which can take a database read, and a login sent earlier is lost without an answer. `call("add", …)` adds `conditions: []` when that version is 2 or later. Every pushed event's latest payload is kept, and `waitFor(name)` resolves on it with a 10-second timeout. `call(event, …)` sends with a fresh id, waits up to 20 seconds for the acknowledgement, and turns `{ ok: false, msg }` into an error. If the socket closes, every waiting call is resolved with `ok: false`, so nothing hangs. A user with two-factor authentication gets `tokenRequired`, and the error says to use a user without it.
 
 In a dry run, `add`, `editMonitor`, `pauseMonitor`, `resumeMonitor`, `deleteMonitor`, `addTag` and `addMonitorTag` are logged and answered with fake ids; the login and the reads (`getTags`, `getMonitor`) still happen, so a dry run shows which monitors already exist.
 
@@ -362,7 +362,7 @@ Every quirk below is something the code depends on. Re-check it when the program
 
 **GitHub**: app JWTs may live at most 10 minutes; installation tokens 60. A deployment must be `inactive` before it can be deleted. Deleting an environment needs Administration: write.
 
-**Uptime Kuma 1.23**: no REST API for monitors; deleting a monitor removes it from status pages (a foreign-key cascade), so the bridge never edits status pages (`saveStatusPage` replaces every group on a page, too risky to do unattended); `editMonitor` saves every field it is sent, so a change starts from `getMonitor`'s whole monitor, and it leaves tags alone (they have their own events); a user with 2FA can't sign in unattended.
+**Uptime Kuma 1.23 and 2.x**: no REST API for monitors; 2.x refuses a new monitor without `conditions` (`NOT NULL constraint failed: monitor.conditions`) and 1.23 refuses one with it (no such column); 2.x doesn't hear a `login` sent before its first `info`; deleting a monitor removes it from status pages (a foreign-key cascade), so the bridge never edits status pages (`saveStatusPage` replaces every group on a page, too risky to do unattended); `editMonitor` saves every field it is sent, so a change starts from `getMonitor`'s whole monitor, and it leaves tags alone (they have their own events); a user with 2FA can't sign in unattended.
 
 **Cloudflare Access**: a token without a permission gets an empty list, not an error, so an empty list is never taken as "gone": removals go by id, and making something without the permission fails with a 403. `PUT` replaces the whole application. A path can't have a query string or a port.
 
@@ -440,7 +440,7 @@ All tests are in `tests/` and run with Node's built-in `node:test`, so there is 
 
 - GitHub only, and Dokploy **applications** only: Docker Compose services aren't handled.
 - Dokploy's API isn't a stable public API, so field names can change between versions; reading both shapes is how the bridge copes today.
-- Uptime Kuma 1.23's Socket.IO events aren't a public API either; 2.x may differ.
+- Uptime Kuma's Socket.IO events aren't a public API either. They were tried on 1.23.17, 2.0.0 and 2.5.13; a later version may differ.
 - Build-log tails need the bridge on the server where builds run.
 - `state.reported` grows with every deployment. At a few hundred bytes per record it would take a very busy server years to matter; pruning records of deployments Dokploy no longer lists would be the fix.
 - A deployment Dokploy deletes while it is still `running` keeps its check open until a Dokploy outage closes it; closing a running check whose deployment Dokploy no longer lists, after a grace period, would be the fix.

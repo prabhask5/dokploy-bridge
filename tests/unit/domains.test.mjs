@@ -741,3 +741,50 @@ test("only the tags in KUMA_KEEP_TAGS keep a monitor from being taken over", asy
   assert.equal(state.domains.d1.adopted, true);
   assert.equal(state.domains.d1.monitorId, 19);
 });
+
+test("a monitor Kuma keeps refusing is tried on every pass and logged once, until it clears", async () => {
+  const { ctx, db, run } = setup(KUMA);
+  await run([stellar()]);
+  const { call } = ctx.kuma;
+  let refusal = "Kuma add: refused";
+  let tries = 0;
+  ctx.kuma.call = async (event, ...args) => {
+    if (event !== "add") return call(event, ...args);
+    tries++;
+    if (refusal) throw new Error(refusal);
+    return call(event, ...args);
+  };
+  const a = stellar({ domains: [dom()] });
+  const logged = (re) => ctx.log.lines.filter((l) => re.test(l)).length;
+  for (let i = 0; i < 3; i++) await run([a]);
+  assert.equal(tries, 3);
+  assert.equal(logged(/planner\.example\.com: Kuma add: refused/), 1);
+
+  refusal = "Kuma add: something else";
+  await run([a]);
+  assert.equal(logged(/something else/), 1, "a different failure is logged");
+
+  refusal = null;
+  await run([a]);
+  assert.ok(db.monitors.some((m) => m.name === "Stellar"));
+});
+
+test("a Kuma that can't be reached is logged once, and again after it answered", async () => {
+  const { ctx, run } = setup(KUMA);
+  await run([stellar()]);
+  const { connect } = ctx.kuma;
+  const down = async () => {
+    throw new Error("cannot reach Uptime Kuma");
+  };
+  const logged = () => ctx.log.lines.filter((l) => /cannot reach Uptime Kuma/.test(l)).length;
+  const a = stellar({ domains: [dom()] });
+  ctx.kuma.connect = down;
+  await run([a]);
+  await run([a]);
+  assert.equal(logged(), 1);
+  ctx.kuma.connect = connect;
+  await run([a]);
+  ctx.kuma.connect = down;
+  await run([stellar({ domains: [dom(), dom({ domainId: "d2", host: "two.example.com" })] })]);
+  assert.equal(logged(), 2);
+});

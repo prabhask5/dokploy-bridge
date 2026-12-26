@@ -1,7 +1,7 @@
 # Managed by prabhask5/standards, which finds and runs this repository's tests. What it cannot see
 # for itself is in tests/ci.toml. Edit that file, not this one.
 name: CI
-run-name: ${{ startsWith(github.ref, 'refs/tags/') && format('Release {0}', github.ref_name) || inputs.suite && format('One suite, {0}', inputs.suite) || inputs.mode == 'release' && format('Release ({0})', inputs.release) || inputs.mode == 'nightly' && 'Nightly' || '' }}
+run-name: ${{ inputs.system && format('Machine ({0})', inputs.system) || startsWith(github.ref, 'refs/tags/') && format('Release {0}', github.ref_name) || inputs.suite && format('One suite, {0}', inputs.suite) || inputs.mode == 'release' && format('Release ({0})', inputs.release) || inputs.mode == 'nightly' && 'Nightly' || '' }}
 
 on:
   pull_request:
@@ -18,7 +18,7 @@ on:
         options: [main, nightly, release]
         default: main
       release:
-        description: "In mode release: what to release"
+        description: "What to release: in mode main an iPhone app's changes, in mode release the rest"
         type: choice
         options: [minor, patch, major, pre]
         default: minor
@@ -28,11 +28,20 @@ on:
       tests:
         description: "With a suite: only these of its tests, one a line"
         type: string
+      system:
+        description: "Not a check but a machine for a session of devbox: linux or macos"
+        type: string
+      address:
+        description: "With a system: the machine's address at devbox's gateway"
+        type: string
+      session:
+        description: "With a system: which session it is for"
+        type: string
 
 # A release and a nightly have a line of their own: GitHub keeps one run waiting in each, and drops it when a
 # newer one comes.
 concurrency:
-  group: ci-${{ github.ref }}-${{ inputs.suite || inputs.mode == 'release' && 'release' || (inputs.mode == 'nightly' || github.event_name == 'schedule') && 'nightly' || 'run' }}
+  group: ci-${{ github.ref }}-${{ inputs.system && github.run_id || inputs.suite || inputs.mode == 'release' && 'release' || (inputs.mode == 'nightly' || github.event_name == 'schedule') && 'nightly' || 'run' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # The most a job of standards may ask for; each asks for its own.
@@ -47,11 +56,23 @@ permissions:
   actions: read
 
 jobs:
+  machine:
+    if: ${{ inputs.system }}
+    uses: prabhask5/standards/.github/workflows/machine.yml@v2
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      system: ${{ inputs.system }}
+      address: ${{ inputs.address }}
+      session: ${{ inputs.session || '' }}
+
   ci:
+    if: ${{ !inputs.system }}
     uses: prabhask5/standards/.github/workflows/standards.yml@v2
     secrets: inherit
     with:
       mode: ${{ inputs.mode || 'auto' }}
-      release: ${{ inputs.mode == 'release' && inputs.release || '' }}
+      release: ${{ inputs.mode != 'nightly' && inputs.release || '' }}
       suite: ${{ inputs.suite || '' }}
       tests: ${{ inputs.tests || '' }}

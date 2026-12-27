@@ -8,9 +8,7 @@ on:
   push:
     branches: [main]
     tags: ["*"]
-  schedule:
-    - cron: "23 7 * * *" # everything, on every system
-  workflow_dispatch:
+  workflow_dispatch: # standards also starts the night this way: everything, on every system
     inputs:
       mode:
         description: What to run
@@ -41,7 +39,7 @@ on:
 # A release and a nightly have a line of their own: GitHub keeps one run waiting in each, and drops it when a
 # newer one comes.
 concurrency:
-  group: ci-${{ github.ref }}-${{ inputs.system && github.run_id || inputs.suite || inputs.mode == 'release' && 'release' || (inputs.mode == 'nightly' || github.event_name == 'schedule') && 'nightly' || 'run' }}
+  group: ci-${{ github.ref }}-${{ inputs.system && github.run_id || inputs.suite || inputs.mode == 'release' && 'release' || inputs.mode == 'nightly' && 'nightly' || 'run' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # The most a job of standards may ask for; each asks for its own.

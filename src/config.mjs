@@ -61,11 +61,13 @@ export function loadConfig(env = process.env) {
       rollbackRegistry: opt(env.NEW_APP_ROLLBACK_REGISTRY),
       buildType: opt(env.NEW_APP_BUILD_TYPE),
     },
-    // Settings applied once to application domains added after this feature first ran (all optional)
+    // Settings applied once to domains added after this feature first ran (all optional)
     newDomain: {
       https: optBool(env.NEW_DOMAIN_HTTPS),
       certificate: opt(env.NEW_DOMAIN_CERTIFICATE),
       portFromDockerfile: bool(env.NEW_DOMAIN_PORT_FROM_DOCKERFILE, false),
+      // Compose services only: Dokploy applies their domains when it deploys them.
+      redeploy: bool(env.NEW_DOMAIN_REDEPLOY, true),
     },
     // Uptime Kuma monitors for new application domains (off unless KUMA_URL is set)
     kuma: {
@@ -130,6 +132,7 @@ export function loadConfig(env = process.env) {
     "NEW_APP_PREVIEW_HTTPS",
     "NEW_APP_PREVIEW_COLLABORATORS_ONLY",
     "NEW_DOMAIN_HTTPS",
+    "NEW_DOMAIN_REDEPLOY",
   ]) {
     if (opt(env[k]) !== undefined && !BOOL_RE.test(opt(env[k])))
       errors.push(`${k} must be true or false, got "${env[k]}"`);

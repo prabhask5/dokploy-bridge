@@ -107,6 +107,71 @@ export function fakeGitHub({ forbid = [] } = {}) {
   return { gh, db };
 }
 
+// A fake Kuma: monitors and notifications, with a log of every call.
+export function fakeKuma({ monitors = [] } = {}) {
+  const db = {
+    monitors: [
+      ...monitors,
+      ...[1, 3]
+        .filter((id) => !monitors.some((m) => m.id === id))
+        .map((id) => ({ id, name: `Other ${id}`, url: `https://m${id}.example.org` })),
+    ],
+    notifications: [
+      { id: 1, name: "Email", isDefault: true },
+      { id: 2, name: "Pager", isDefault: false },
+    ],
+    tags: [{ id: 1, name: "other-tool", color: "#4B5563" }],
+    calls: [],
+    connects: 0,
+  };
+  let next = 50;
+  const find = (id) => db.monitors.find((m) => m.id === id);
+  const kuma = {
+    async connect() {
+      db.connects++;
+    },
+    close() {},
+    monitors: () => db.monitors,
+    notifications: () => db.notifications,
+    async call(event, ...args) {
+      db.calls.push([event, ...args]);
+      if (event === "add") {
+        const id = next++;
+        db.monitors.push({ id, ...args[0] });
+        return { ok: true, monitorID: id };
+      }
+      if (event === "pauseMonitor" || event === "resumeMonitor") {
+        const m = db.monitors.find((x) => x.id === args[0]);
+        m.active = event === "resumeMonitor";
+        return { ok: true };
+      }
+      if (event === "getTags") return { ok: true, tags: db.tags };
+      if (event === "addTag") {
+        const tag = { id: db.tags.length + 1, ...args[0] };
+        db.tags.push(tag);
+        return { ok: true, tag };
+      }
+      if (event === "addMonitorTag") {
+        const [tagId, id, value] = args;
+        const { name, color } = db.tags.find((t) => t.id === tagId);
+        find(id).tags = [...(find(id).tags || []), { tag_id: tagId, name, color, value }];
+        return { ok: true };
+      }
+      if (event === "getMonitor") return { ok: true, monitor: structuredClone(find(args[0])) };
+      if (event === "editMonitor") {
+        Object.assign(find(args[0].id), args[0]);
+        return { ok: true, monitorID: args[0].id };
+      }
+      if (event === "deleteMonitor") {
+        db.monitors = db.monitors.filter((m) => m.id !== args[0]);
+        return { ok: true };
+      }
+      throw new Error(`fake Kuma: unhandled ${event}`);
+    },
+  };
+  return { kuma, db };
+}
+
 export function ctxWith({
   cfg = testConfig(),
   store = memoryStore(),

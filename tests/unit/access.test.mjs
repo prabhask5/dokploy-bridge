@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { ONLY_ME, OPEN, RESYNC_MS, RETRY_MS, planDomain, syncAccess } from "../../src/access.mjs";
 import { createCloudflare, HttpError } from "../../src/clients.mjs";
 import { loadConfig } from "../../src/config.mjs";
+import { asApp } from "../../src/compose.mjs";
 import { GONE_GRACE_MS } from "../../src/domains.mjs";
 import { accessMarkers } from "../../src/util.mjs";
 import { app, ctxWith, memoryStore, recordingLog, testConfig } from "../support/helpers.mjs";
@@ -134,6 +135,20 @@ test("protected: the domain asks, exempt paths and the health path don't", async
   assert.deepEqual(policy.include, [{ email: { email: "owner@example.org" } }]);
   assert.equal(policy.session_duration, "720h");
   assert.equal(s.db.policies.find((p) => p.name === OPEN).decision, "bypass");
+});
+
+test("a Compose service's domain is protected like an application's", async () => {
+  const s = setup();
+  const compose = asApp({
+    composeId: "c1",
+    name: "exchange",
+    composeStatus: "done",
+    description: "access: protected\nhealth: /up",
+    domains: [{ domainId: "d1", host: HOST, https: true, path: "/", domainType: "compose" }],
+  });
+  await s.run([compose]);
+  assert.equal(s.asks(HOST), true);
+  assert.equal(s.asks(`${HOST}/up`), false);
 });
 
 test("public: only the exempt paths ask, never the health path", async () => {

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // dokploy-bridge: GitHub Deployments + checks, preview cleanup and preview follow-ups for
-// every application on a self-hosted Dokploy. See README.md.
+// every application on a self-hosted Dokploy, and domains and monitors for its Compose services
+// too. See README.md.
 import fs from "node:fs";
 import { loadConfig } from "./config.mjs";
 import { createLog } from "./log.mjs";
@@ -11,7 +12,8 @@ import { applyNewAppSettings, newAppState } from "./newapps.mjs";
 import { syncApp } from "./sync.mjs";
 import { isIgnored } from "./util.mjs";
 import { hasNewAppSettings } from "./newapps.mjs";
-import { hasDomainSettings, syncDomains } from "./domains.mjs";
+import { domainsEnabled, hasDomainSettings, syncDomains } from "./domains.mjs";
+import { asApp } from "./compose.mjs";
 import { syncAccess } from "./access.mjs";
 import { createKuma } from "./kuma.mjs";
 import { OUTAGE_SETTLE_MS, settleForOutage } from "./reporting.mjs";
@@ -122,14 +124,33 @@ export async function tick(ctx) {
       log.info(`[${brief.name}] ${e.message}`);
     }
   }
+  // Compose services, for their domains only.
+  const composes = new Map();
+  if (domainsEnabled(cfg) || cfg.access.token)
+    for (const p of projects)
+      for (const c of [
+        ...(p.compose || []),
+        ...(p.environments || []).flatMap((e) => e.compose || []),
+      ])
+        if (c?.composeId) composes.set(c.composeId, c);
+  for (const brief of composes.values()) {
+    if (isIgnored(brief, cfg.ignoreApps)) continue;
+    try {
+      const c = await dk("GET", `compose.one?composeId=${brief.composeId}`);
+      if (!isIgnored(c, cfg.ignoreApps)) fetched.set(c.composeId, asApp(c));
+    } catch (e) {
+      log.info(`[${brief.name}] ${e.message}`);
+    }
+  }
+  const listed = new Set([...byId.keys(), ...composes.keys()]);
   // Before the monitors: a health path is open by the time a new monitor checks it.
   try {
-    await syncAccess(ctx, fetched, new Set(byId.keys()));
+    await syncAccess(ctx, fetched, listed);
   } catch (e) {
     log.info(`Cloudflare Access: ${e.message}`);
   }
   try {
-    await syncDomains(ctx, fetched, new Set(byId.keys()));
+    await syncDomains(ctx, fetched, listed, new Set(composes.keys()));
   } catch (e) {
     log.info(`domains: ${e.message}`);
   }

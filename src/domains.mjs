@@ -1,5 +1,7 @@
-// Application domains added after this feature first ran:
-//  - NEW_DOMAIN_* settings are applied once (HTTPS, certificate, port from the Dockerfile)
+// Domains of applications and Compose services added after this feature first ran:
+//  - NEW_DOMAIN_* settings are applied once (HTTPS, certificate, port from the Dockerfile or the
+//    Compose service's container)
+//  - a Compose service is deployed again, which is when its domains start to work (compose.mjs)
 //  - an Uptime Kuma monitor is created once the app has deployed
 //  - that monitor is paused while the app is stopped and resumed when it runs again (KUMA_PAUSE_STOPPED)
 //  - that monitor is deleted when the domain or its app is removed
@@ -7,6 +9,7 @@
 // Domains that already existed are recorded and their settings left alone. A monitor made by hand
 // for any Dokploy domain is taken over in place, history and all (KUMA_ADOPT), unless another tool
 // or the owner marked it as theirs.
+import { exposedByContainer, routeDomains, startRoute, webPort } from "./compose.mjs";
 import {
   dockerfilePath,
   exposedPort,
@@ -47,7 +50,12 @@ export const checksHost = (m, host) =>
 
 export const appDomains = (a) =>
   (a.domains || []).filter(
-    (d) => d.domainId && d.host && (d.domainType || "application") === "application",
+    (d) =>
+      d.domainId &&
+      d.host &&
+      (a.isCompose
+        ? (d.domainType || "compose") === "compose"
+        : (d.domainType || "application") === "application"),
   );
 
 const hasDeployed = (a) =>
@@ -67,18 +75,43 @@ export const GONE_GRACE_MS = 5 * 60 * 1000;
 
 export const domainsEnabled = (cfg) => Boolean(cfg.kuma.url) || hasDomainSettings(cfg);
 
-// apps: Map of applicationId -> app fetched this tick (not ignored).
-// listed: Set of every applicationId project.all returned, ignored apps included.
-export async function syncDomains(ctx, apps, listed) {
+// Compose services came to the bridge after applications did, so they have a baseline of their own:
+// those there when they were first looked at (state.composes[id].existing) keep the domains they had
+// when first read, which may be a later pass if one failed to load.
+function baselineComposes({ log, store }, apps, composes) {
+  const { state } = store;
+  const first = state.composes === undefined;
+  state.composes ||= {};
+  for (const id of composes) state.composes[id] ||= { existing: first };
+  let kept = 0;
+  for (const a of apps.values()) {
+    const s = a.isCompose && state.composes[a.applicationId];
+    if (!s || !s.existing || s.read) continue;
+    for (const d of appDomains(a)) {
+      if (state.domains[d.domainId]) continue;
+      state.domains[d.domainId] = { appId: a.applicationId, host: d.host, origin: "existing" };
+      kept++;
+    }
+    s.read = true;
+  }
+  store.save();
+  if (kept) log.info(`domains: ${kept} existing domain(s) of Compose services left as configured`);
+}
+
+// apps: Map of id -> app or Compose service (asApp) fetched this tick (not ignored).
+// listed: Set of every id project.all returned, ignored ones included.
+// composes: those of them that are Compose services.
+export async function syncDomains(ctx, apps, listed, composes = new Set()) {
   const { cfg, log, store } = ctx;
   if (!domainsEnabled(cfg)) return;
   const { state } = store;
   state.domains ||= {};
+  baselineComposes(ctx, apps, composes);
 
   if (!state.domainsBaselined) {
     for (const a of apps.values())
       for (const d of appDomains(a))
-        state.domains[d.domainId] = { appId: a.applicationId, host: d.host, origin: "existing" };
+        state.domains[d.domainId] ||= { appId: a.applicationId, host: d.host, origin: "existing" };
     state.domainsBaselined = true;
     store.save();
     log.info(`domains: ${Object.keys(state.domains).length} existing domain(s) left as configured`);
@@ -88,6 +121,7 @@ export async function syncDomains(ctx, apps, listed) {
   const kumaWork = [];
   const present = new Set();
   for (const a of apps.values()) {
+    const known = [];
     for (const d of appDomains(a)) {
       present.add(d.domainId);
       let rec = state.domains[d.domainId];
@@ -103,6 +137,7 @@ export async function syncDomains(ctx, apps, listed) {
           filled: !hasDomainSettings(cfg),
           monitor: cfg.kuma.url ? "pending" : "n/a",
         };
+        if (a.isCompose) startRoute(rec, a, d);
         log.info(`[${a.name}] new domain ${d.host}`);
         store.save();
       }
@@ -110,7 +145,8 @@ export async function syncDomains(ctx, apps, listed) {
       if (rec.origin !== "new") {
         // A domain from before the bridge: its settings are left alone, but a monitor made by
         // hand for it is taken over, once, and then looked after like the bridge's own.
-        if (!rec.created) {
+        // One renamed since goes on, for the monitor of its new name.
+        if (!rec.created && rec.monitor !== "pending") {
           if (adopting && !monitorMarkers(a.description).off)
             kumaWork.push({ kind: "adopt", rec, a, d });
           continue;
@@ -140,11 +176,24 @@ export async function syncDomains(ctx, apps, listed) {
           paused: undefined,
         });
         if (rec.monitor !== "n/a") rec.monitor = "pending";
+        if (a.isCompose) startRoute(rec, a);
         store.save();
       }
+      known.push({ d, rec });
+    }
+    if (a.isCompose)
+      await routeDomains(
+        ctx,
+        a,
+        known.map((x) => x.rec),
+        cfg.newDomain.redeploy && hasDomainSettings(cfg),
+      );
+    for (const { d, rec } of known) {
       const stopped = cfg.kuma.pauseStopped && isStopped(a);
-      // The monitor waits for the settings above, so it gets the final scheme and port.
-      if (cfg.kuma.url && rec.monitor === "pending" && rec.filled && hasDeployed(a) && !stopped)
+      // The monitor waits for the settings above, so it gets the final scheme and port, and for a
+      // deployment that has the domain.
+      const live = a.isCompose ? rec.route === "done" : hasDeployed(a);
+      if (cfg.kuma.url && rec.monitor === "pending" && rec.filled && live && !stopped)
         kumaWork.push({ kind: "create", rec, a, d });
       // Monitors the bridge made before it tagged them get the tag, once.
       if (cfg.kuma.url && rec.created && rec.monitorId && !rec.tagged)
@@ -177,6 +226,15 @@ export async function syncDomains(ctx, apps, listed) {
     }
     return now - rec.goneAt >= GONE_GRACE_MS;
   });
+  // A domain removed and added again is a new one with the same monitor, which stays with it.
+  const removedIds = new Set(removed.map(([id]) => id));
+  for (const [, rec] of removed)
+    if (
+      Object.entries(state.domains).some(
+        ([id, r]) => !removedIds.has(id) && r.created && r.monitorId === rec.monitorId,
+      )
+    )
+      rec.created = false;
   const deletes = removed.filter(([, rec]) => rec.created && rec.monitorId);
   if (cfg.kuma.url && deletes.length > cfg.kuma.maxDeletes) {
     log.once(
@@ -243,10 +301,37 @@ export async function syncDomains(ctx, apps, listed) {
   }
 }
 
+// The port a Compose service's domain should lead to; undefined: not known yet.
+async function composePort(ctx, a, d) {
+  // Before the first deploy there is no container; during one it may be the old one.
+  if (!hasDeployed(a) || a.applicationStatus === "running") return undefined;
+  const exposed = await exposedByContainer(ctx, a, d);
+  if (!exposed && isStopped(a)) return undefined;
+  const port = webPort(exposed, d.port);
+  if (port) return port;
+  ctx.log.info(
+    `[${a.name}] ${d.host}: ${exposed ? `the container of ${d.serviceName} exposes no port` : `no container of ${d.serviceName} found`}; domain port left at ${d.port}`,
+  );
+  return d.port;
+}
+
 async function fillDomain(ctx, a, d, rec) {
   const { cfg, log, dk, gh, store } = ctx;
   const nd = cfg.newDomain;
   const patch = {};
+  let known = true;
+  let failure;
+  if (nd.portFromDockerfile && a.isCompose) {
+    try {
+      const port = await composePort(ctx, a, d);
+      known = port !== undefined;
+      if (known && port !== d.port) patch.port = port;
+    } catch (e) {
+      // The rest doesn't depend on it.
+      known = false;
+      failure = e;
+    }
+  }
   if (nd.portFromDockerfile && a.buildType === "dockerfile") {
     // Wait for the repository: the domain is often added before it's connected.
     if (!hasGithubSource(a)) return;
@@ -263,9 +348,12 @@ async function fillDomain(ctx, a, d, rec) {
     if (port && port !== d.port) patch.port = port;
     else if (!port) log.debug(`[${a.name}] no EXPOSE in ${path}; domain port left at ${d.port}`);
   }
-  if (nd.https !== undefined && d.https !== nd.https) patch.https = nd.https;
-  if (nd.certificate !== undefined && d.certificateType !== nd.certificate)
-    patch.certificateType = nd.certificate;
+  // Not again while a Compose service's port is waited for: the owner may have changed them since.
+  if (!rec.settled) {
+    if (nd.https !== undefined && d.https !== nd.https) patch.https = nd.https;
+    if (nd.certificate !== undefined && d.certificateType !== nd.certificate)
+      patch.certificateType = nd.certificate;
+  }
   if (Object.keys(patch).length) {
     await dk("POST", "domain.update", domainUpdate(d, patch));
     Object.assign(d, patch);
@@ -277,9 +365,12 @@ async function fillDomain(ctx, a, d, rec) {
     // The preview port follows the first domain; let it follow the corrected port.
     if (patch.port && ctx.store.state.apps[a.applicationId])
       ctx.store.state.apps[a.applicationId].previewPortSynced = false;
+    if (a.isCompose) startRoute(rec, a);
   }
-  rec.filled = true;
+  if (known) rec.filled = true;
+  else rec.settled = true;
   store.save();
+  if (failure) throw failure;
 }
 
 // domain.update validates the whole domain, not just the fields being changed: host and

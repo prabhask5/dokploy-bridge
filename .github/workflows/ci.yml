@@ -29,13 +29,13 @@ on:
         description: "With a suite: only these of its tests, one a line"
         type: string
       system:
-        description: "Not a check but a machine for a session of devbox: linux or macos"
+        description: "Not a check but a machine that stays and takes commands: linux or macos"
         type: string
       address:
-        description: "With a system: the machine's address at devbox's gateway"
+        description: "With a system: where the machine finds its host (standards, docs/machines.md)"
         type: string
       session:
-        description: "With a system: which session it is for"
+        description: "With a system: a word of the host's, which anybody may read"
         type: string
 
 # A release and a nightly have a line of their own: GitHub keeps one run waiting in each, and drops it when a

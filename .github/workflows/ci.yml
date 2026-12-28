@@ -1,7 +1,8 @@
 # Managed by prabhask5/standards, which finds and runs this repository's tests. What it cannot see
 # for itself is in tests/ci.toml. Edit that file, not this one.
 name: CI
-run-name: ${{ inputs.system && format('Machine ({0})', inputs.system) || startsWith(github.ref, 'refs/tags/') && format('Release {0}', github.ref_name) || inputs.suite && format('One suite, {0}', inputs.suite) || inputs.mode == 'release' && format('Release ({0})', inputs.release) || inputs.mode == 'nightly' && 'Nightly' || '' }}
+run-name: >-
+  ${{ inputs.system && format('Machine ({0})', inputs.system) || startsWith(github.ref, 'refs/tags/') && format('Release {0}', github.ref_name) || inputs.night && format('Nightly fix: {0}', inputs.suite) || inputs.suite && format('One suite, {0}', inputs.suite) || inputs.mode == 'release' && format('Release ({0})', inputs.release) || inputs.mode == 'nightly' && 'Nightly' || '' }}
 
 on:
   pull_request:
@@ -26,6 +27,9 @@ on:
       tests:
         description: "With a suite: only these of its tests, one a line"
         type: string
+      night:
+        description: "With a suite: the id of the failed nightly run it is of, to check its fix"
+        type: string
       system:
         description: "Not a check but a machine that stays and takes commands: linux or macos"
         type: string
@@ -39,8 +43,8 @@ on:
 # A release and a nightly have a line of their own: GitHub keeps one run waiting in each, and drops it when a
 # newer one comes.
 concurrency:
-  group: ci-${{ github.ref }}-${{ inputs.system && github.run_id || inputs.suite || inputs.mode == 'release' && 'release' || inputs.mode == 'nightly' && 'nightly' || 'run' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.ref }}-${{ inputs.system && github.run_id || inputs.night && 'nightly-fix' || inputs.suite || inputs.mode == 'release' && 'release' || inputs.mode == 'nightly' && 'nightly' || 'run' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || inputs.night != '' }}
 
 # The most a job of standards may ask for; each asks for its own.
 permissions:
@@ -74,3 +78,27 @@ jobs:
       release: ${{ inputs.mode != 'nightly' && inputs.release || '' }}
       suite: ${{ inputs.suite || '' }}
       tests: ${{ inputs.tests || '' }}
+      night: ${{ inputs.night || '' }}
+
+  # What failed at night and may be fixed now is checked at once, in a run of its own. Only while there is
+  # something to check, and never what makes this run red.
+  nightly-fix:
+    needs: ci
+    if: ${{ !cancelled() && needs.ci.outputs.check }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SUITES: ${{ needs.ci.outputs.check }}
+          NIGHT: ${{ needs.ci.outputs.check-of }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          for try in 1 2 3; do
+            gh workflow run ci.yml -R "$GITHUB_REPOSITORY" --ref "$BRANCH" -f suite="$SUITES" -f night="$NIGHT" && exit 0
+            sleep $((try * 20))
+          done
+          exit 1

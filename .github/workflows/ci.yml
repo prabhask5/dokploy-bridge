@@ -1,4 +1,4 @@
-# Managed by prabhask5/standards, which finds and runs this repository's tests. What it cannot see
+# Managed by prabhask5/my-standards, which finds and runs this repository's tests. What it cannot see
 # for itself is in tests/ci.toml. Edit that file, not this one.
 name: CI
 run-name: >-
@@ -60,7 +60,7 @@ permissions:
 jobs:
   machine:
     if: ${{ inputs.system }}
-    uses: prabhask5/standards/.github/workflows/machine.yml@v2
+    uses: prabhask5/my-standards/.github/workflows/machine.yml@v2
     permissions:
       contents: read
       id-token: write
@@ -71,7 +71,7 @@ jobs:
 
   ci:
     if: ${{ !inputs.system }}
-    uses: prabhask5/standards/.github/workflows/standards.yml@v2
+    uses: prabhask5/my-standards/.github/workflows/standards.yml@v2
     secrets: inherit
     with:
       mode: ${{ inputs.mode || 'auto' }}

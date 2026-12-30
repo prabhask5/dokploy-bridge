@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Managed by prabhask5/standards: `standards check` before every push. It runs the format, the lint and
+# Managed by prabhask5/my-standards: `standards check` before every push. It runs the format, the lint and
 # the tests this change can affect, so that a slip shows here, in seconds, and not in CI.
 #   enable once per clone:   git config core.hooksPath .githooks
 #   skip once:               git push --no-verify
